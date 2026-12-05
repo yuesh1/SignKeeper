@@ -139,4 +139,96 @@ describe('AliyunSmsProvider', () => {
     expect(sendRes.requestId).toBe('REQ-999');
     expect(sendRes.bizId).toBe('BIZ-888');
   });
+
+  it('queries carrier delivery receipts via QuerySendDetails (delivered, failed, pending)', async () => {
+    const mockFetch = vi.fn<FetchLike>(async (_url, init) => {
+      const params = new URLSearchParams(String(init?.body ?? ''));
+      expect(params.get('Action')).toBe('QuerySendDetails');
+      expect(params.get('PhoneNumber')).toBe('13800138000');
+      expect(params.get('SendDate')).toBe('20261205');
+
+      const bizId = params.get('BizId');
+      if (bizId === 'BIZ-OK') {
+        return new Response(
+          JSON.stringify({
+            Code: 'OK',
+            Message: 'OK',
+            RequestId: 'REQ-R1',
+            TotalCount: '1',
+            SmsSendDetailDTOs: {
+              SmsSendDetailDTO: [
+                {
+                  SendStatus: 3,
+                  ErrCode: 'DELIVERED',
+                  SendDate: '2026-12-05 16:00:01',
+                  ReceiveDate: '2026-12-05 16:00:05',
+                  Content: '【示例品牌】您的验证码是123456',
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (bizId === 'BIZ-FAIL') {
+        return new Response(
+          JSON.stringify({
+            Code: 'OK',
+            Message: 'OK',
+            RequestId: 'REQ-R2',
+            TotalCount: '1',
+            SmsSendDetailDTOs: {
+              SmsSendDetailDTO: [
+                {
+                  SendStatus: 2,
+                  ErrCode: 'BLACK',
+                  SendDate: '2026-12-05 16:00:01',
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          Code: 'OK',
+          Message: 'OK',
+          RequestId: 'REQ-R3',
+          TotalCount: '0',
+          SmsSendDetailDTOs: { SmsSendDetailDTO: [] },
+        }),
+        { status: 200 }
+      );
+    });
+
+    const provider = new AliyunSmsProvider(mockFetch);
+
+    const delivered = await provider.queryDeliveryReceipt(
+      { accessKeyId: 'ak', accessKeySecret: 'sk' },
+      { phoneNumber: '+86 138-0013-8000', bizId: 'BIZ-OK', sendDate: '20261205' }
+    );
+    expect(delivered.ok).toBe(true);
+    expect(delivered.status).toBe('delivered');
+    expect(delivered.errCode).toBe('DELIVERED');
+    expect(delivered.receiveDate).toBe('2026-12-05 16:00:05');
+
+    const failed = await provider.queryDeliveryReceipt(
+      { accessKeyId: 'ak', accessKeySecret: 'sk' },
+      { phoneNumber: '13800138000', bizId: 'BIZ-FAIL', sendDate: '20261205' }
+    );
+    expect(failed.ok).toBe(true);
+    expect(failed.status).toBe('failed');
+    expect(failed.errCode).toBe('BLACK');
+    expect(failed.message).toContain('黑名单');
+
+    const pending = await provider.queryDeliveryReceipt(
+      { accessKeyId: 'ak', accessKeySecret: 'sk' },
+      { phoneNumber: '13800138000', bizId: 'BIZ-WAIT', sendDate: '20261205' }
+    );
+    expect(pending.ok).toBe(true);
+    expect(pending.status).toBe('pending');
+  });
 });

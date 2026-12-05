@@ -405,6 +405,35 @@
       .join('');
   }
 
+  function renderReceiptCell(log) {
+    if (!log.bizId) {
+      return '<span class="sub-meta">—（未生成流水号）</span>';
+    }
+
+    let badge = '<span class="badge badge-muted">未查询</span>';
+    if (log.receiptStatus === 'delivered') {
+      badge = '<span class="badge badge-ok">已送达手机</span>';
+    } else if (log.receiptStatus === 'failed') {
+      badge = '<span class="badge badge-danger">运营商投递失败</span>';
+    } else if (log.receiptStatus === 'pending') {
+      badge = '<span class="badge badge-warn">等待回执</span>';
+    } else if (log.receiptStatus === 'unknown') {
+      badge = '<span class="badge badge-warn">查询异常</span>';
+    }
+
+    const detailLine = log.receiptMessage
+      ? `<div class="sub-meta" style="margin-top:4px; color:${log.receiptStatus === 'failed' ? 'var(--danger)' : 'var(--ink-secondary)'};">${esc(log.receiptMessage)}</div>`
+      : '';
+    const receiveLine = log.receiptReceiveDate
+      ? `<div class="sub-meta tnum">送达时间: ${esc(log.receiptReceiveDate)}</div>`
+      : '';
+    const contentLine = log.receiptContent
+      ? `<div class="sub-meta" title="${esc(log.receiptContent)}">内容: ${esc(log.receiptContent.slice(0, 38))}${log.receiptContent.length > 38 ? '…' : ''}</div>`
+      : '';
+
+    return `${badge}${detailLine}${receiveLine}${contentLine}`;
+  }
+
   function renderLogsTable() {
     const tbody = document.getElementById('logs-tbody');
     if (state.logs.length === 0) {
@@ -418,14 +447,19 @@
       .map((log) => {
         const statusBadge =
           log.status === 'success'
-            ? '<span class="badge badge-ok">发送成功</span>'
+            ? '<span class="badge badge-ok">已受理</span>'
             : log.status === 'simulated'
               ? '<span class="badge badge-info">演示模拟</span>'
-              : '<span class="badge badge-danger">发送失败</span>';
+              : '<span class="badge badge-danger">提交失败</span>';
+
+        const canQueryReceipt = Boolean(log.bizId);
 
         return `
           <tr>
-            <td class="tnum" style="white-space:nowrap;">${formatDateTime(log.createdAt)}</td>
+            <td class="tnum" style="white-space:nowrap;">
+              <div>${formatDateTime(log.createdAt)}</div>
+              <div class="sub-meta">${triggerLabel[log.triggerType] || log.triggerType} · ${log.durationMs} ms</div>
+            </td>
             <td>
               <div style="font-weight:600;">【${esc(log.signName)}】</div>
               <div class="sub-meta">${esc(log.accountName)}</div>
@@ -434,14 +468,20 @@
               <div class="mono">${esc(log.templateCode || '—')}</div>
               <div class="sub-meta mono">${esc(log.phoneMasked)}</div>
             </td>
-            <td><span class="badge badge-muted">${triggerLabel[log.triggerType] || log.triggerType}</span></td>
-            <td>
+            <td style="max-width:220px;">
               ${statusBadge}
-              <div class="sub-meta tnum">${log.durationMs} ms</div>
+              <div class="sub-meta" title="${esc(log.message)}">${esc(log.message.slice(0, 36))}${log.message.length > 36 ? '…' : ''}</div>
+              ${log.bizId ? `<div class="sub-meta mono">BizId: ${esc(log.bizId)}</div>` : ''}
             </td>
-            <td style="max-width:320px;">
-              <div style="font-size:13px;">${esc(log.message)}</div>
-              ${log.requestId ? `<div class="sub-meta mono">ReqID: ${esc(log.requestId)}</div>` : ''}
+            <td style="max-width:290px;">
+              ${renderReceiptCell(log)}
+            </td>
+            <td style="text-align:right; white-space:nowrap;">
+              ${
+                canQueryReceipt
+                  ? `<button class="btn btn-sm" data-action="query-receipt" data-id="${log.id}">查回执</button>`
+                  : '<span class="sub-meta">—</span>'
+              }
             </td>
           </tr>`;
       })
@@ -730,6 +770,24 @@
     }
   }
 
+  async function refreshPendingReceipts() {
+    try {
+      toast('正在向云端查询待定运营商回执...', 'info');
+      const res = await api('/api/logs/receipts/refresh', { method: 'POST' });
+      if (res.summary.total === 0) {
+        toast('当前没有待查询回执的近期短信记录', 'info');
+      } else {
+        toast(
+          `回执刷新完成：已送达 ${res.summary.delivered}，投递失败 ${res.summary.failed}，等待中 ${res.summary.pending}`,
+          res.summary.failed > 0 ? 'error' : 'ok'
+        );
+      }
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
   // ==================== Event Wiring ====================
 
   document.querySelectorAll('.nav-tab').forEach((btn) => {
@@ -760,6 +818,7 @@
   document.getElementById('btn-sync-all').addEventListener('click', syncAll);
   document.getElementById('btn-accounts-sync-all').addEventListener('click', syncAll);
   document.getElementById('btn-run-due').addEventListener('click', runDueKeepAlives);
+  document.getElementById('btn-refresh-receipts').addEventListener('click', refreshPendingReceipts);
   document.getElementById('btn-refresh-logs').addEventListener('click', refreshAll);
   document.getElementById('btn-add-webhook').addEventListener('click', () => {
     document.getElementById('form-webhook').reset();
@@ -1036,6 +1095,13 @@
         btn.disabled = true;
         const res = await api(`/api/webhooks/${id}/test`, { method: 'POST' });
         toast(res.ok ? '测试通知发送成功' : `测试发送失败: ${res.message}`, res.ok ? 'ok' : 'error');
+        await refreshAll();
+      } else if (action === 'query-receipt') {
+        btn.disabled = true;
+        const res = await api(`/api/logs/${id}/receipt`, { method: 'POST' });
+        const status = res.receipt?.status;
+        const tone = status === 'delivered' ? 'ok' : status === 'failed' || !res.ok ? 'error' : 'info';
+        toast(res.receipt?.message || '回执查询完成', tone);
         await refreshAll();
       } else if (action === 'delete-webhook') {
         if (!confirm('确定删除该 Webhook 通知渠道吗？')) return;

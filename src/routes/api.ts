@@ -348,6 +348,31 @@ export function createApiRouter(deps: ApiDependencies): Router {
     res.json({ logs: repo.listLogs(Number.isFinite(limit) ? limit : 100, accountId) });
   });
 
+  router.post('/logs/:id/receipt', async (req: Request, res: Response) => {
+    const id = Number.parseInt(String(req.params.id), 10);
+    if (!Number.isFinite(id)) {
+      res.status(400).json({ error: '无效的日志 ID' });
+      return;
+    }
+    try {
+      const outcome = await keepAlive.refreshLogReceipt(id);
+      res.json(outcome);
+    } catch (error) {
+      res.status(404).json({ error: error instanceof Error ? error.message : '回执查询失败' });
+    }
+  });
+
+  router.post('/logs/receipts/refresh', async (_req: Request, res: Response) => {
+    const results = await keepAlive.refreshPendingReceipts(30);
+    const delivered = results.filter((r) => r.receipt.status === 'delivered').length;
+    const failed = results.filter((r) => r.receipt.status === 'failed').length;
+    const pending = results.filter((r) => r.receipt.status === 'pending').length;
+    res.json({
+      results,
+      summary: { total: results.length, delivered, failed, pending },
+    });
+  });
+
   // ==================== Webhooks ====================
 
   router.get('/webhooks', (_req: Request, res: Response) => {

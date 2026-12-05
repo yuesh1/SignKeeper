@@ -84,7 +84,8 @@ Never use a root account AccessKey. Create a dedicated RAM user in Alibaba Cloud
       "Action": [
         "dysms:QuerySmsSignList",
         "dysms:QuerySmsTemplateList",
-        "dysms:SendSms"
+        "dysms:SendSms",
+        "dysms:QuerySendDetails"
       ],
       "Resource": "*"
     }

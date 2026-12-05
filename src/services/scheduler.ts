@@ -14,11 +14,13 @@ export interface SchedulerStatus {
 export class KeepAliveScheduler {
   private keepAliveTask: ScheduledTask | null = null;
   private syncTask: ScheduledTask | null = null;
+  private receiptTask: ScheduledTask | null = null;
   private lastKeepAliveRunAt: string | null = null;
   private lastSyncRunAt: string | null = null;
   private lastRunSummary: string | null = null;
   private isExecutingKeepAlive = false;
   private isExecutingSync = false;
+  private isCheckingReceipts = false;
 
   constructor(
     private readonly repo: SignKeeperRepository,
@@ -43,13 +45,32 @@ export class KeepAliveScheduler {
     this.syncTask = cron.schedule(syncExpr, () => {
       void this.triggerSyncCycle();
     });
+
+    // Automatically refresh pending carrier delivery receipts every 5 minutes
+    this.receiptTask = cron.schedule('*/5 * * * *', () => {
+      void this.triggerReceiptRefreshCycle();
+    });
   }
 
   stop(): void {
     this.keepAliveTask?.stop();
     this.syncTask?.stop();
+    this.receiptTask?.stop();
     this.keepAliveTask = null;
     this.syncTask = null;
+    this.receiptTask = null;
+  }
+
+  async triggerReceiptRefreshCycle(): Promise<void> {
+    if (this.isCheckingReceipts) return;
+    this.isCheckingReceipts = true;
+    try {
+      await this.keepAlive.refreshPendingReceipts(25);
+    } catch {
+      // Non-fatal background receipt check
+    } finally {
+      this.isCheckingReceipts = false;
+    }
   }
 
   async triggerKeepAliveCycle(): Promise<void> {

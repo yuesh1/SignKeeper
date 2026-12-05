@@ -55,6 +55,26 @@ export interface SendSmsResult {
   simulated?: boolean;
 }
 
+export type DeliveryReceiptStatus = 'pending' | 'delivered' | 'failed' | 'unknown';
+
+export interface QueryReceiptRequest {
+  phoneNumber: string;
+  bizId: string;
+  /** Send date in China Standard Time (yyyyMMdd), e.g. 20261205 */
+  sendDate: string;
+}
+
+export interface DeliveryReceiptResult {
+  ok: boolean;
+  status: DeliveryReceiptStatus;
+  errCode?: string;
+  message: string;
+  sendDate?: string;
+  receiveDate?: string;
+  content?: string;
+  requestId?: string;
+}
+
 export interface ConnectionTestResult {
   ok: boolean;
   message: string;
@@ -86,4 +106,8 @@ export interface SmsProvider {
   listSigns(credentials: ProviderCredentials): Promise<RemoteSign[]>;
   listTemplates(credentials: ProviderCredentials): Promise<RemoteTemplate[]>;
   sendSms(credentials: ProviderCredentials, request: SendSmsRequest): Promise<SendSmsResult>;
+  queryDeliveryReceipt?(
+    credentials: ProviderCredentials,
+    request: QueryReceiptRequest
+  ): Promise<DeliveryReceiptResult>;
 }

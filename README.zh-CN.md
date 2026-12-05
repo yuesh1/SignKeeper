@@ -79,7 +79,8 @@ DEMO_MODE=true npm run dev
       "Action": [
         "dysms:QuerySmsSignList",
         "dysms:QuerySmsTemplateList",
-        "dysms:SendSms"
+        "dysms:SendSms",
+        "dysms:QuerySendDetails"
       ],
       "Resource": "*"
     }

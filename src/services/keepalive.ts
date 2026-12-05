@@ -6,7 +6,7 @@ import {
   type TemplateRecord,
 } from '../db/repository.js';
 import type { ProviderRegistry } from '../providers/registry.js';
-import type { SendSmsResult } from '../providers/types.js';
+import type { DeliveryReceiptResult, SendSmsResult } from '../providers/types.js';
 import { maskPhone } from './crypto.js';
 import type { WebhookNotifier } from './notifier.js';
 import {
@@ -386,6 +386,7 @@ export class KeepAliveService {
         ? 'success'
         : 'failed';
 
+    const hasReceiptTracking = Boolean(result.countsAsKeepAlive && result.bizId);
     const logId = this.repo.insertKeepAliveLog({
       accountId: account.id,
       accountName: account.name,
@@ -396,6 +397,7 @@ export class KeepAliveService {
       templateParams,
       phoneMasked: enriched.effectivePhoneMasked || '未配置',
       phoneHash: enriched.effectivePhone ? hashPhone(enriched.effectivePhone) : '',
+      phoneNumber: enriched.effectivePhone || undefined,
       triggerType,
       status,
       countsAsKeepalive: result.countsAsKeepAlive,
@@ -404,15 +406,21 @@ export class KeepAliveService {
       requestId: result.requestId ?? null,
       bizId: result.bizId ?? null,
       durationMs: result.durationMs,
+      receiptStatus: hasReceiptTracking ? 'pending' : '',
+      receiptMessage: hasReceiptTracking ? '等待运营商返回送达回执' : '',
       createdAt: now.toISOString(),
     });
+
+    if (hasReceiptTracking && !result.simulated) {
+      this.scheduleAutoReceiptCheck(logId);
+    }
 
     // Fire webhook notification asynchronously (never fail the SMS action on webhook error)
     await this.notifier
       .dispatch({
         event: result.countsAsKeepAlive ? 'success' : 'failure',
         title: result.countsAsKeepAlive
-          ? `签名保活成功：【${sign.signName}】`
+          ? `签名保活提交成功：【${sign.signName}】`
           : `签名保活失败：【${sign.signName}】`,
         summary: result.message,
         details: [
@@ -681,6 +689,7 @@ export class KeepAliveService {
         templateParams: sign.signName === '示例科技验证码' ? { code: '639204', minute: '5' } : { name: '管理员', product: 'SignKeeper', time: '03:00' },
         phoneMasked: maskPhone(sign.accountDefaultPhone),
         phoneHash: hashPhone(sign.accountDefaultPhone),
+        phoneNumber: sign.accountDefaultPhone,
         triggerType: 'scheduled',
         status: 'simulated',
         countsAsKeepalive: true,
@@ -689,6 +698,11 @@ export class KeepAliveService {
         requestId: `DEMO-HIST-${sign.id}`,
         bizId: `${lastDate.getTime()}001^0`,
         durationMs: 118,
+        receiptStatus: 'delivered',
+        receiptCode: 'DELIVERED',
+        receiptMessage: '[演示模式] 运营商回执：已成功送达手机 (DELIVERED)',
+        receiptReceiveDate: lastDate.toISOString().replace('T', ' ').slice(0, 19),
+        receiptCheckedAt: lastDate.toISOString(),
         createdAt: lastDate.toISOString(),
       });
     }
@@ -698,6 +712,182 @@ export class KeepAliveService {
       signsSynced: r1.signsTotal + r2.signsTotal,
     };
   }
+
+  /**
+   * Queries the carrier delivery receipt for a single keep-alive log via the cloud provider
+   * (e.g. Aliyun QuerySendDetails) and persists the latest status.
+   */
+  async refreshLogReceipt(logId: number): Promise<{
+    ok: boolean;
+    log: KeepAliveLogRecord;
+    receipt: DeliveryReceiptResult;
+  }> {
+    const logWithPhone = this.repo.getLogWithPhone(logId);
+    if (!logWithPhone) {
+      throw new Error(`日志记录不存在 (id=${logId})`);
+    }
+
+    const account = this.repo.getAccountWithSecret(logWithPhone.accountId);
+    if (!account) {
+      throw new Error(`关联云账号不存在或已删除 (accountId=${logWithPhone.accountId})`);
+    }
+
+    const provider = this.providers.get(account.provider);
+    if (!provider.queryDeliveryReceipt) {
+      const receipt: DeliveryReceiptResult = {
+        ok: false,
+        status: 'unknown',
+        errCode: 'NOT_SUPPORTED',
+        message: `${provider.meta.name} 暂未实现回执查询接口`,
+      };
+      return { ok: false, log: logWithPhone, receipt };
+    }
+
+    if (!logWithPhone.bizId) {
+      const receipt: DeliveryReceiptResult = {
+        ok: false,
+        status: 'unknown',
+        errCode: 'NO_BIZ_ID',
+        message: '该条记录没有回执流水号 (BizId)，无法查询运营商回执',
+      };
+      return { ok: false, log: logWithPhone, receipt };
+    }
+
+    // Use encrypted phone saved with log, or fall back to sign/account phone for legacy logs
+    let phoneNumber = logWithPhone.phoneNumber;
+    if (!phoneNumber && logWithPhone.signId) {
+      const sign = this.repo.getSignById(logWithPhone.signId);
+      phoneNumber = sign?.phoneOverride || account.defaultPhone || null;
+    }
+    if (!phoneNumber) {
+      phoneNumber = account.defaultPhone || null;
+    }
+
+    if (!phoneNumber) {
+      const receipt: DeliveryReceiptResult = {
+        ok: false,
+        status: 'unknown',
+        errCode: 'NO_PHONE',
+        message: '缺少完整接收手机号，无法向阿里云查询该条回执',
+      };
+      return { ok: false, log: logWithPhone, receipt };
+    }
+
+    const sendDate = formatCstDateYmd(new Date(logWithPhone.createdAt));
+    const previousStatus = logWithPhone.receiptStatus;
+
+    const receipt = await provider.queryDeliveryReceipt(
+      {
+        accessKeyId: account.accessKeyId,
+        accessKeySecret: account.accessKeySecret,
+        region: account.region,
+      },
+      {
+        phoneNumber,
+        bizId: logWithPhone.bizId,
+        sendDate,
+      }
+    );
+
+    if (receipt.ok) {
+      this.repo.updateLogReceipt(logId, {
+        receiptStatus: receipt.status,
+        receiptCode: receipt.errCode || '',
+        receiptMessage: receipt.message,
+        receiptReceiveDate: receipt.receiveDate ?? null,
+        receiptContent: receipt.content ?? null,
+      });
+
+      // Notify via webhook when carrier delivery definitively fails
+      if (receipt.status === 'failed' && previousStatus !== 'failed') {
+        await this.notifier
+          .dispatch({
+            event: 'failure',
+            title: `短信运营商回执失败：【${logWithPhone.signName}】`,
+            summary: `${receipt.message}（注：阿里云规则下发送失败通常仍计入 180 天保活，但建议排查签名/模板或号码状态）`,
+            details: [
+              { label: '云账号', value: `${account.name} (${account.provider})` },
+              { label: '短信签名', value: `【${logWithPhone.signName}】` },
+              { label: '接收号码', value: logWithPhone.phoneMasked },
+              { label: 'BizId', value: logWithPhone.bizId },
+              { label: '运营商错误码', value: receipt.errCode || 'UNKNOWN' },
+            ],
+          })
+          .catch(() => {
+            // Non-fatal
+          });
+      }
+    } else {
+      // Persist query error message while keeping status pending if it was previously pending
+      this.repo.updateLogReceipt(logId, {
+        receiptStatus: previousStatus === 'pending' ? 'pending' : 'unknown',
+        receiptCode: receipt.errCode || 'QUERY_ERROR',
+        receiptMessage: receipt.message,
+      });
+    }
+
+    const updated = this.repo.getLogWithPhone(logId) ?? logWithPhone;
+    const { phoneNumber: _omit, ...safeLog } = updated;
+    return { ok: receipt.ok, log: safeLog, receipt };
+  }
+
+  async refreshPendingReceipts(limit = 30): Promise<
+    Array<{
+      logId: number;
+      ok: boolean;
+      receipt: DeliveryReceiptResult;
+    }>
+  > {
+    const ids = this.repo.listPendingReceiptLogIds(limit);
+    const results: Array<{ logId: number; ok: boolean; receipt: DeliveryReceiptResult }> = [];
+    for (const id of ids) {
+      try {
+        const res = await this.refreshLogReceipt(id);
+        results.push({ logId: id, ok: res.ok, receipt: res.receipt });
+      } catch (error) {
+        results.push({
+          logId: id,
+          ok: false,
+          receipt: {
+            ok: false,
+            status: 'unknown',
+            errCode: 'ERROR',
+            message: error instanceof Error ? error.message : '回执查询失败',
+          },
+        });
+      }
+    }
+    return results;
+  }
+
+  private scheduleAutoReceiptCheck(logId: number): void {
+    const firstTimer = setTimeout(() => {
+      void this.refreshLogReceipt(logId)
+        .then((res) => {
+          if (res.receipt.status === 'pending') {
+            const secondTimer = setTimeout(() => {
+              void this.refreshLogReceipt(logId).catch(() => {});
+            }, 35_000);
+            secondTimer.unref();
+          }
+        })
+        .catch(() => {});
+    }, 12_000);
+    firstTimer.unref();
+  }
+}
+
+/**
+ * Formats a Date into China Standard Time (UTC+8) `yyyyMMdd` string
+ * required by Aliyun Dysmsapi QuerySendDetails SendDate parameter.
+ */
+export function formatCstDateYmd(date: Date): string {
+  const cstMs = date.getTime() + 8 * 60 * 60 * 1000;
+  const cst = new Date(cstMs);
+  const y = cst.getUTCFullYear();
+  const m = String(cst.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(cst.getUTCDate()).padStart(2, '0');
+  return `${y}${m}${d}`;
 }
 
 function sleep(ms: number): Promise<void> {

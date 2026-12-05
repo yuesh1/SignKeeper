@@ -130,9 +130,32 @@ describe('SignKeeper REST API end-to-end', () => {
     expect(overviewAfter.stats.dueCount).toBe(0);
 
     const logs = (await fetch(`${baseUrl}/api/logs`).then((r) => r.json())) as {
-      logs: Array<{ signName: string; countsAsKeepalive: boolean }>;
+      logs: Array<{ id: number; signName: string; countsAsKeepalive: boolean; receiptStatus: string }>;
     };
     expect(logs.logs.length).toBeGreaterThanOrEqual(3);
+
+    // Newly sent logs start as 'pending' receipt and transition to 'delivered' upon querying receipt
+    const pendingLog = logs.logs.find((l) => l.receiptStatus === 'pending');
+    expect(pendingLog).toBeDefined();
+
+    const singleReceiptRes = await fetch(`${baseUrl}/api/logs/${pendingLog!.id}/receipt`, {
+      method: 'POST',
+    });
+    expect(singleReceiptRes.status).toBe(200);
+    const singleReceiptJson = (await singleReceiptRes.json()) as {
+      ok: boolean;
+      log: { receiptStatus: string; receiptCode: string };
+    };
+    expect(singleReceiptJson.ok).toBe(true);
+    expect(singleReceiptJson.log.receiptStatus).toBe('delivered');
+    expect(singleReceiptJson.log.receiptCode).toBe('DELIVERED');
+
+    // Batch refresh remaining pending receipts
+    const batchReceiptRes = (await fetch(`${baseUrl}/api/logs/receipts/refresh`, {
+      method: 'POST',
+    }).then((r) => r.json())) as { summary: { total: number; delivered: number } };
+    expect(batchReceiptRes.summary.total).toBeGreaterThanOrEqual(1);
+    expect(batchReceiptRes.summary.delivered).toBe(batchReceiptRes.summary.total);
 
     // Verify Webhook CRUD hides raw secret/URL
     const whCreate = await fetch(`${baseUrl}/api/webhooks`, {

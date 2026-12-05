@@ -3,8 +3,10 @@ import { extractTemplateVariables } from '../services/template-params.js';
 import type {
   AuditStatus,
   ConnectionTestResult,
+  DeliveryReceiptResult,
   ProviderCredentials,
   ProviderMetadata,
+  QueryReceiptRequest,
   RemoteSign,
   RemoteTemplate,
   SendSmsRequest,
@@ -379,7 +381,7 @@ export class AliyunSmsProvider implements SmsProvider {
         // carrier delivery failure after API acceptance still counts on Aliyun side.
         countsAsKeepAlive: success,
         code,
-        message: success ? '短信发送请求已受理（保活生效）' : formatAliyunError(code, res.Message),
+        message: success ? '短信发送请求已受理（等待运营商回执）' : formatAliyunError(code, res.Message),
         requestId: res.RequestId,
         bizId: res.BizId,
         durationMs,
@@ -394,6 +396,130 @@ export class AliyunSmsProvider implements SmsProvider {
       };
     }
   }
+
+  async queryDeliveryReceipt(
+    credentials: ProviderCredentials,
+    request: QueryReceiptRequest
+  ): Promise<DeliveryReceiptResult> {
+    try {
+      const normalizedPhone = request.phoneNumber
+        .trim()
+        .replace(/[\s\-()]/g, '')
+        .replace(/^(\+86|0086|86)(?=1\d{10}$)/, '');
+
+      const res = await this.callApi<QuerySendDetailsResponse>(credentials, 'QuerySendDetails', {
+        PhoneNumber: normalizedPhone,
+        BizId: request.bizId.trim(),
+        SendDate: request.sendDate.trim(),
+        PageSize: 10,
+        CurrentPage: 1,
+      });
+
+      if (res.Code !== 'OK') {
+        return {
+          ok: false,
+          status: 'unknown',
+          errCode: res.Code || 'ERROR',
+          message: formatAliyunError(res.Code, res.Message),
+          requestId: res.RequestId,
+        };
+      }
+
+      const items = res.SmsSendDetailDTOs?.SmsSendDetailDTO ?? [];
+      if (items.length === 0) {
+        return {
+          ok: true,
+          status: 'pending',
+          errCode: 'PENDING',
+          message: '阿里云暂未同步该条回执记录，请数秒后刷新',
+          requestId: res.RequestId,
+        };
+      }
+
+      const detail = items[0];
+      if (detail.SendStatus === 3) {
+        return {
+          ok: true,
+          status: 'delivered',
+          errCode: detail.ErrCode || 'DELIVERED',
+          message: `已成功送达手机 (${detail.ErrCode || 'DELIVERED'})`,
+          sendDate: detail.SendDate,
+          receiveDate: detail.ReceiveDate,
+          content: detail.Content,
+          requestId: res.RequestId,
+        };
+      }
+
+      if (detail.SendStatus === 2) {
+        return {
+          ok: true,
+          status: 'failed',
+          errCode: detail.ErrCode || 'DELIVERY_FAILED',
+          message: formatCarrierReceiptError(detail.ErrCode),
+          sendDate: detail.SendDate,
+          receiveDate: detail.ReceiveDate,
+          content: detail.Content,
+          requestId: res.RequestId,
+        };
+      }
+
+      return {
+        ok: true,
+        status: 'pending',
+        errCode: detail.ErrCode || 'WAITING_RECEIPT',
+        message: '等待运营商返回送达回执',
+        sendDate: detail.SendDate,
+        receiveDate: detail.ReceiveDate,
+        content: detail.Content,
+        requestId: res.RequestId,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        status: 'unknown',
+        errCode: 'NETWORK_ERROR',
+        message: error instanceof Error ? error.message : '查询回执接口异常',
+      };
+    }
+  }
+}
+
+interface QuerySendDetailsResponse extends AliyunBaseResponse {
+  TotalCount?: string | number;
+  SmsSendDetailDTOs?: {
+    SmsSendDetailDTO?: Array<{
+      ErrCode?: string;
+      TemplateCode?: string;
+      OutId?: string;
+      ReceiveDate?: string;
+      SendDate?: string;
+      PhoneNum?: string;
+      Content?: string;
+      SendStatus?: number;
+    }>;
+  };
+}
+
+function formatCarrierReceiptError(errCode?: string): string {
+  const hints: Record<string, string> = {
+    BLACK: '运营商回执失败：接收手机号在运营商黑名单/退订列表中',
+    MOBILE_IN_BLACK: '运营商回执失败：手机号在短信黑名单中',
+    MOBILE_NOT_ON_SERVICE: '运营商回执失败：手机号停机、空号或不在服务区',
+    INVALID_NUMBER: '运营商回执失败：手机号码无效',
+    CONTENT_KEYWORD: '运营商回执失败：短信内容触发敏感词拦截',
+    SP_UNKNOWN_ERROR: '运营商网关返回未知错误',
+    USER_REJECT: '运营商回执失败：用户侧拒收短信',
+    SIGN_NAME_NOT_MATCH: '运营商回执失败：签名与报备或模板不匹配',
+    SMS_SIGNATURE_SCENE_ILLEGAL: '运营商回执失败：签名场景类型与模板不匹配',
+    PARAM_LENGTH_LIMIT: '运营商回执失败：模板变量长度超限',
+    TEMPLATE_MISSING_PARAMETERS: '运营商回执失败：缺少模板变量参数',
+    BUSINESS_LIMIT_CONTROL: '运营商回执失败：触发流控限制',
+  };
+
+  if (errCode && hints[errCode]) {
+    return `${hints[errCode]} (${errCode})`;
+  }
+  return `运营商投递失败 (${errCode || 'UNKNOWN'})`;
 }
 
 function formatAliyunError(code?: string, message?: string): string {
@@ -401,7 +527,7 @@ function formatAliyunError(code?: string, message?: string): string {
     InvalidAccessKeyId: 'AccessKey ID 不存在或已被禁用',
     'InvalidAccessKeyId.NotFound': 'AccessKey ID 不存在',
     SignatureDoesNotMatch: 'AccessKey Secret 不正确，请核对密钥',
-    Forbidden: 'RAM 子账号缺少短信权限（需授权 dysms:QuerySmsSignList / QuerySmsTemplateList / SendSms）',
+    Forbidden: 'RAM 子账号缺少短信权限（需授权 dysms:QuerySmsSignList / QuerySmsTemplateList / SendSms / QuerySendDetails）',
     'isv.SMS_SIGNATURE_ILLEGAL': '短信签名不合法或未通过审核',
     'isv.SMS_TEMPLATE_ILLEGAL': '短信模板不合法或未关联该签名',
     'isv.INVALID_PARAMETERS': '模板变量参数格式不符合要求，请检查 TemplateParam',

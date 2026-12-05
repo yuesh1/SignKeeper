@@ -152,4 +152,22 @@ export class DemoSmsProvider implements SmsProvider {
       simulated: true,
     };
   }
+
+  async queryDeliveryReceipt(
+    _credentials: ProviderCredentials,
+    request: { phoneNumber: string; bizId: string; sendDate: string }
+  ) {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    return {
+      ok: true,
+      status: 'delivered' as const,
+      errCode: 'DELIVERED',
+      message: '[演示模式] 运营商回执：已成功送达手机 (DELIVERED)',
+      sendDate: dateStr,
+      receiveDate: dateStr,
+      requestId: `DEMO-RCPT-${request.bizId.slice(-6)}`,
+    };
+  }
 }

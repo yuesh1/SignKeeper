@@ -87,6 +87,7 @@ function migrateSchema(db: DatabaseSync): void {
       template_params_json TEXT NOT NULL DEFAULT '{}',
       phone_masked TEXT NOT NULL DEFAULT '',
       phone_hash TEXT NOT NULL DEFAULT '',
+      phone_enc TEXT NOT NULL DEFAULT '',
       trigger_type TEXT NOT NULL DEFAULT 'manual',
       status TEXT NOT NULL,
       counts_as_keepalive INTEGER NOT NULL DEFAULT 0,
@@ -95,6 +96,12 @@ function migrateSchema(db: DatabaseSync): void {
       request_id TEXT,
       biz_id TEXT,
       duration_ms INTEGER NOT NULL DEFAULT 0,
+      receipt_status TEXT NOT NULL DEFAULT '',
+      receipt_code TEXT NOT NULL DEFAULT '',
+      receipt_message TEXT NOT NULL DEFAULT '',
+      receipt_receive_date TEXT,
+      receipt_checked_at TEXT,
+      receipt_content TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -125,12 +132,29 @@ function migrateSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_logs_sign ON keepalive_logs(sign_id);
   `);
 
-  // Safe additive migration for existing SQLite databases created before phone_hash
-  const logColumns = db.prepare('PRAGMA table_info(keepalive_logs)').all() as Array<{ name: string }>;
-  if (!logColumns.some((col) => col.name === 'phone_hash')) {
-    db.exec("ALTER TABLE keepalive_logs ADD COLUMN phone_hash TEXT NOT NULL DEFAULT '';");
+  // Safe additive migrations for existing SQLite databases
+  const logColumns = new Set(
+    (db.prepare('PRAGMA table_info(keepalive_logs)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  const additiveCols: Array<[string, string]> = [
+    ['phone_hash', "TEXT NOT NULL DEFAULT ''"],
+    ['phone_enc', "TEXT NOT NULL DEFAULT ''"],
+    ['receipt_status', "TEXT NOT NULL DEFAULT ''"],
+    ['receipt_code', "TEXT NOT NULL DEFAULT ''"],
+    ['receipt_message', "TEXT NOT NULL DEFAULT ''"],
+    ['receipt_receive_date', 'TEXT'],
+    ['receipt_checked_at', 'TEXT'],
+    ['receipt_content', 'TEXT'],
+  ];
+  for (const [col, def] of additiveCols) {
+    if (!logColumns.has(col)) {
+      db.exec(`ALTER TABLE keepalive_logs ADD COLUMN ${col} ${def};`);
+    }
   }
   db.exec(
     'CREATE INDEX IF NOT EXISTS idx_logs_rate_limit ON keepalive_logs(account_id, phone_hash, created_at DESC);'
+  );
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_logs_receipt_pending ON keepalive_logs(receipt_status, created_at DESC);'
   );
 }

@@ -88,6 +88,12 @@ export interface KeepAliveLogRecord {
   requestId: string | null;
   bizId: string | null;
   durationMs: number;
+  receiptStatus: '' | 'pending' | 'delivered' | 'failed' | 'unknown';
+  receiptCode: string;
+  receiptMessage: string;
+  receiptReceiveDate: string | null;
+  receiptCheckedAt: string | null;
+  receiptContent: string | null;
   createdAt: string;
 }
 
@@ -596,16 +602,40 @@ export class SignKeeperRepository {
   // ==================== Keep-Alive Logs ====================
 
   insertKeepAliveLog(
-    entry: Omit<KeepAliveLogRecord, 'id' | 'createdAt'> & { phoneHash?: string; createdAt?: string }
+    entry: Omit<
+      KeepAliveLogRecord,
+      | 'id'
+      | 'createdAt'
+      | 'receiptStatus'
+      | 'receiptCode'
+      | 'receiptMessage'
+      | 'receiptReceiveDate'
+      | 'receiptCheckedAt'
+      | 'receiptContent'
+    > & {
+      phoneHash?: string;
+      phoneNumber?: string;
+      receiptStatus?: KeepAliveLogRecord['receiptStatus'];
+      receiptCode?: string;
+      receiptMessage?: string;
+      receiptReceiveDate?: string | null;
+      receiptCheckedAt?: string | null;
+      receiptContent?: string | null;
+      createdAt?: string;
+    }
   ): number {
     const createdAt = entry.createdAt ?? new Date().toISOString();
+    const phoneEnc = entry.phoneNumber?.trim() ? this.vault.encrypt(entry.phoneNumber.trim()) : '';
+
     const res = this.db
       .prepare(`
         INSERT INTO keepalive_logs (
           account_id, account_name, provider, sign_id, sign_name, template_code,
-          template_params_json, phone_masked, phone_hash, trigger_type, status, counts_as_keepalive,
-          code, message, request_id, biz_id, duration_ms, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          template_params_json, phone_masked, phone_hash, phone_enc, trigger_type, status, counts_as_keepalive,
+          code, message, request_id, biz_id, duration_ms,
+          receipt_status, receipt_code, receipt_message, receipt_receive_date, receipt_checked_at, receipt_content,
+          created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         entry.accountId,
@@ -617,6 +647,7 @@ export class SignKeeperRepository {
         JSON.stringify(entry.templateParams ?? {}),
         entry.phoneMasked,
         entry.phoneHash ?? '',
+        phoneEnc,
         entry.triggerType,
         entry.status,
         entry.countsAsKeepalive ? 1 : 0,
@@ -625,9 +656,88 @@ export class SignKeeperRepository {
         entry.requestId ?? null,
         entry.bizId ?? null,
         entry.durationMs,
+        entry.receiptStatus ?? '',
+        entry.receiptCode ?? '',
+        entry.receiptMessage ?? '',
+        entry.receiptReceiveDate ?? null,
+        entry.receiptCheckedAt ?? null,
+        entry.receiptContent ?? null,
         createdAt
       );
     return Number(res.lastInsertRowid);
+  }
+
+  getLogWithPhone(id: number): (KeepAliveLogRecord & { phoneNumber: string | null }) | null {
+    const row = this.db.prepare('SELECT * FROM keepalive_logs WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+
+    let phoneNumber: string | null = null;
+    if (row.phone_enc && String(row.phone_enc).length > 0) {
+      try {
+        phoneNumber = this.vault.decrypt(String(row.phone_enc));
+      } catch {
+        phoneNumber = null;
+      }
+    }
+
+    return {
+      ...mapLogRow(row),
+      phoneNumber,
+    };
+  }
+
+  updateLogReceipt(
+    id: number,
+    receipt: {
+      receiptStatus: KeepAliveLogRecord['receiptStatus'];
+      receiptCode: string;
+      receiptMessage: string;
+      receiptReceiveDate?: string | null;
+      receiptContent?: string | null;
+      checkedAt?: string;
+    }
+  ): boolean {
+    const checkedAt = receipt.checkedAt ?? new Date().toISOString();
+    const res = this.db
+      .prepare(`
+        UPDATE keepalive_logs
+        SET receipt_status = ?,
+            receipt_code = ?,
+            receipt_message = ?,
+            receipt_receive_date = COALESCE(?, receipt_receive_date),
+            receipt_content = COALESCE(?, receipt_content),
+            receipt_checked_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        receipt.receiptStatus,
+        receipt.receiptCode,
+        receipt.receiptMessage,
+        receipt.receiptReceiveDate ?? null,
+        receipt.receiptContent ?? null,
+        checkedAt,
+        id
+      );
+    return Number(res.changes) > 0;
+  }
+
+  listPendingReceiptLogIds(limit = 30, maxAgeHours = 72, now: Date = new Date()): number[] {
+    const cutoff = new Date(now.getTime() - maxAgeHours * 60 * 60 * 1000).toISOString();
+    const rows = this.db
+      .prepare(`
+        SELECT id FROM keepalive_logs
+        WHERE biz_id IS NOT NULL
+          AND biz_id != ''
+          AND created_at >= ?
+          AND (receipt_status = 'pending' OR (receipt_status = '' AND counts_as_keepalive = 1))
+        ORDER BY created_at DESC
+        LIMIT ?
+      `)
+      .all(cutoff, limit) as Array<{ id: number }>;
+
+    return rows.map((r) => Number(r.id));
   }
 
   getPhoneSendUsage(
@@ -677,26 +787,7 @@ export class SignKeeperRepository {
         : this.db.prepare(sql).all(safeLimit)
     ) as Array<Record<string, unknown>>;
 
-    return rows.map((row) => ({
-      id: Number(row.id),
-      accountId: Number(row.account_id),
-      accountName: String(row.account_name),
-      provider: String(row.provider) as ProviderId,
-      signId: row.sign_id !== null && row.sign_id !== undefined ? Number(row.sign_id) : null,
-      signName: String(row.sign_name),
-      templateCode: String(row.template_code || ''),
-      templateParams: safeParseRecord(String(row.template_params_json || '{}')) ?? {},
-      phoneMasked: String(row.phone_masked || ''),
-      triggerType: String(row.trigger_type) as KeepAliveLogRecord['triggerType'],
-      status: String(row.status) as KeepAliveLogRecord['status'],
-      countsAsKeepalive: Boolean(row.counts_as_keepalive),
-      code: String(row.code || ''),
-      message: String(row.message || ''),
-      requestId: row.request_id ? String(row.request_id) : null,
-      bizId: row.biz_id ? String(row.biz_id) : null,
-      durationMs: Number(row.duration_ms || 0),
-      createdAt: String(row.created_at),
-    }));
+    return rows.map(mapLogRow);
   }
 
   // ==================== Webhooks ====================
@@ -918,6 +1009,35 @@ function mapSignRow(row: Record<string, unknown>): SignRecord {
     lastResultCode: row.last_result_code ? String(row.last_result_code) : null,
     lastResultMessage: row.last_result_message ? String(row.last_result_message) : null,
     syncedAt: String(row.synced_at),
+  };
+}
+
+function mapLogRow(row: Record<string, unknown>): KeepAliveLogRecord {
+  return {
+    id: Number(row.id),
+    accountId: Number(row.account_id),
+    accountName: String(row.account_name),
+    provider: String(row.provider) as ProviderId,
+    signId: row.sign_id !== null && row.sign_id !== undefined ? Number(row.sign_id) : null,
+    signName: String(row.sign_name),
+    templateCode: String(row.template_code || ''),
+    templateParams: safeParseRecord(String(row.template_params_json || '{}')) ?? {},
+    phoneMasked: String(row.phone_masked || ''),
+    triggerType: String(row.trigger_type) as KeepAliveLogRecord['triggerType'],
+    status: String(row.status) as KeepAliveLogRecord['status'],
+    countsAsKeepalive: Boolean(row.counts_as_keepalive),
+    code: String(row.code || ''),
+    message: String(row.message || ''),
+    requestId: row.request_id ? String(row.request_id) : null,
+    bizId: row.biz_id ? String(row.biz_id) : null,
+    durationMs: Number(row.duration_ms || 0),
+    receiptStatus: String(row.receipt_status || '') as KeepAliveLogRecord['receiptStatus'],
+    receiptCode: String(row.receipt_code || ''),
+    receiptMessage: String(row.receipt_message || ''),
+    receiptReceiveDate: row.receipt_receive_date ? String(row.receipt_receive_date) : null,
+    receiptCheckedAt: row.receipt_checked_at ? String(row.receipt_checked_at) : null,
+    receiptContent: row.receipt_content ? String(row.receipt_content) : null,
+    createdAt: String(row.created_at),
   };
 }
 
