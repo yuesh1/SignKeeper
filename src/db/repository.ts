@@ -119,6 +119,10 @@ export interface GlobalSettings {
   freezeWindowDays: number;
   autoSyncEnabled: boolean;
   schedulerEnabled: boolean;
+  rateLimitMaxPerHour: number;
+  rateLimitMaxPerDay: number;
+  rateLimitMinIntervalSec: number;
+  staggerSpreadDays: number;
 }
 
 const DEFAULT_SETTINGS: GlobalSettings = {
@@ -127,6 +131,10 @@ const DEFAULT_SETTINGS: GlobalSettings = {
   freezeWindowDays: 180,
   autoSyncEnabled: true,
   schedulerEnabled: true,
+  rateLimitMaxPerHour: 3,
+  rateLimitMaxPerDay: 8,
+  rateLimitMinIntervalSec: 65,
+  staggerSpreadDays: 14,
 };
 
 export function addDaysIso(baseDate: Date, days: number): string {
@@ -533,6 +541,7 @@ export class SignKeeperRepository {
       code: string;
       message: string;
       cycleDays: number;
+      nextKeepAliveAt?: string;
       now?: Date;
     }
   ): void {
@@ -540,7 +549,7 @@ export class SignKeeperRepository {
     const nowIso = now.toISOString();
 
     if (options.countsAsKeepAlive) {
-      const nextIso = addDaysIso(now, options.cycleDays);
+      const nextIso = options.nextKeepAliveAt ?? addDaysIso(now, options.cycleDays);
       this.db
         .prepare(`
           UPDATE signs
@@ -586,15 +595,17 @@ export class SignKeeperRepository {
 
   // ==================== Keep-Alive Logs ====================
 
-  insertKeepAliveLog(entry: Omit<KeepAliveLogRecord, 'id' | 'createdAt'> & { createdAt?: string }): number {
+  insertKeepAliveLog(
+    entry: Omit<KeepAliveLogRecord, 'id' | 'createdAt'> & { phoneHash?: string; createdAt?: string }
+  ): number {
     const createdAt = entry.createdAt ?? new Date().toISOString();
     const res = this.db
       .prepare(`
         INSERT INTO keepalive_logs (
           account_id, account_name, provider, sign_id, sign_name, template_code,
-          template_params_json, phone_masked, trigger_type, status, counts_as_keepalive,
+          template_params_json, phone_masked, phone_hash, trigger_type, status, counts_as_keepalive,
           code, message, request_id, biz_id, duration_ms, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         entry.accountId,
@@ -605,6 +616,7 @@ export class SignKeeperRepository {
         entry.templateCode,
         JSON.stringify(entry.templateParams ?? {}),
         entry.phoneMasked,
+        entry.phoneHash ?? '',
         entry.triggerType,
         entry.status,
         entry.countsAsKeepalive ? 1 : 0,
@@ -616,6 +628,39 @@ export class SignKeeperRepository {
         createdAt
       );
     return Number(res.lastInsertRowid);
+  }
+
+  getPhoneSendUsage(
+    accountId: number,
+    phoneHash: string,
+    now: Date = new Date()
+  ): { sentInLastHour: number; sentInLastDay: number; lastSentAt: string | null } {
+    if (!phoneHash) {
+      return { sentInLastHour: 0, sentInLastDay: 0, lastSentAt: null };
+    }
+
+    const hourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
+    const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+
+    const row = this.db
+      .prepare(`
+        SELECT
+          SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS hour_count,
+          COUNT(*) AS day_count,
+          MAX(created_at) AS last_sent_at
+        FROM keepalive_logs
+        WHERE account_id = ?
+          AND phone_hash = ?
+          AND created_at >= ?
+          AND code NOT IN ('PRECONDITION_FAILED', 'RATE_LIMIT_DEFERRED')
+      `)
+      .get(hourAgo, accountId, phoneHash, dayAgo) as Record<string, unknown> | undefined;
+
+    return {
+      sentInLastHour: Number(row?.hour_count || 0),
+      sentInLastDay: Number(row?.day_count || 0),
+      lastSentAt: row?.last_sent_at ? String(row.last_sent_at) : null,
+    };
   }
 
   listLogs(limit = 100, accountId?: number): KeepAliveLogRecord[] {
@@ -819,6 +864,13 @@ export class SignKeeperRepository {
       freezeWindowDays: parseIntOr(map.get('freezeWindowDays'), DEFAULT_SETTINGS.freezeWindowDays),
       autoSyncEnabled: parseBoolOr(map.get('autoSyncEnabled'), DEFAULT_SETTINGS.autoSyncEnabled),
       schedulerEnabled: parseBoolOr(map.get('schedulerEnabled'), DEFAULT_SETTINGS.schedulerEnabled),
+      rateLimitMaxPerHour: parseIntOr(map.get('rateLimitMaxPerHour'), DEFAULT_SETTINGS.rateLimitMaxPerHour),
+      rateLimitMaxPerDay: parseIntOr(map.get('rateLimitMaxPerDay'), DEFAULT_SETTINGS.rateLimitMaxPerDay),
+      rateLimitMinIntervalSec: parseIntOr(
+        map.get('rateLimitMinIntervalSec'),
+        DEFAULT_SETTINGS.rateLimitMinIntervalSec
+      ),
+      staggerSpreadDays: parseIntOr(map.get('staggerSpreadDays'), DEFAULT_SETTINGS.staggerSpreadDays),
     };
   }
 

@@ -9,6 +9,11 @@ import type { ProviderRegistry } from '../providers/registry.js';
 import type { SendSmsResult } from '../providers/types.js';
 import { maskPhone } from './crypto.js';
 import type { WebhookNotifier } from './notifier.js';
+import {
+  computeStaggeredNextKeepAliveAt,
+  evaluateRateLimit,
+  hashPhone,
+} from './rate-limiter.js';
 import { buildAutoTemplateParams, renderTemplatePreview } from './template-params.js';
 
 export type SignHealthStatus = 'healthy' | 'warning' | 'due' | 'never_sent' | 'paused' | 'not_approved';
@@ -53,6 +58,18 @@ export interface KeepAliveExecutionResult {
   accountName: string;
   result: SendSmsResult;
   logId: number;
+  deferred?: boolean;
+  nextKeepAliveAt?: string;
+}
+
+export interface BatchKeepAliveOptions {
+  /**
+   * When true (used by background cron scheduler), sleeps across the short
+   * minIntervalSec cooldown if hourly/daily quotas still have capacity.
+   * When false (HTTP requests), immediately defers instead of blocking the request.
+   */
+  allowIntervalWait?: boolean;
+  now?: Date;
 }
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -345,11 +362,21 @@ export class KeepAliveService {
       );
     }
 
+    const settings = this.repo.getSettings();
+    const staggered = computeStaggeredNextKeepAliveAt(
+      now,
+      enriched.effectiveCycleDays,
+      settings.staggerSpreadDays,
+      account.id,
+      sign.signName
+    );
+
     this.repo.recordSignKeepAliveOutcome(sign.id, {
       countsAsKeepAlive: result.countsAsKeepAlive,
       code: result.code,
       message: result.message,
       cycleDays: enriched.effectiveCycleDays,
+      nextKeepAliveAt: result.countsAsKeepAlive ? staggered.nextKeepAliveAt : undefined,
       now,
     });
 
@@ -368,6 +395,7 @@ export class KeepAliveService {
       templateCode,
       templateParams,
       phoneMasked: enriched.effectivePhoneMasked || '未配置',
+      phoneHash: enriched.effectivePhone ? hashPhone(enriched.effectivePhone) : '',
       triggerType,
       status,
       countsAsKeepalive: result.countsAsKeepAlive,
@@ -394,6 +422,9 @@ export class KeepAliveService {
           { label: '接收号码', value: enriched.effectivePhoneMasked || '未配置' },
           { label: '触发方式', value: triggerType === 'scheduled' ? '定时任务' : triggerType === 'batch' ? '批量保活' : '手动触发' },
           { label: '响应码', value: result.code },
+          ...(result.countsAsKeepAlive
+            ? [{ label: '下次保活', value: staggered.nextKeepAliveAt.slice(0, 10) }]
+            : []),
           ...(result.requestId ? [{ label: 'RequestId', value: result.requestId }] : []),
         ],
         timestamp: now.toISOString(),
@@ -408,28 +439,150 @@ export class KeepAliveService {
       accountName: account.name,
       result,
       logId,
+      deferred: false,
+      nextKeepAliveAt: result.countsAsKeepAlive ? staggered.nextKeepAliveAt : undefined,
     };
+  }
+
+  /**
+   * Executes a batch of signatures with per-(account, phone) anti-rate-limit throttling.
+   * - Sorts by freeze urgency so expiring signs always receive quota first.
+   * - Interleaves across different (account, phone) buckets so unrelated accounts don't wait on each other.
+   * - Respects hourly/daily quotas and minimum send interval; defers overflow signs safely for the next cron cycle.
+   * - Immediately pauses a bucket if the cloud API returns BUSINESS_LIMIT_CONTROL.
+   */
+  private async executeBatchWithRateLimit(
+    candidates: EnrichedSignDTO[],
+    triggerType: KeepAliveLogRecord['triggerType'],
+    options: BatchKeepAliveOptions = {}
+  ): Promise<KeepAliveExecutionResult[]> {
+    if (candidates.length === 0) return [];
+
+    const settings = this.repo.getSettings();
+    const policy = {
+      maxPerHour: settings.rateLimitMaxPerHour,
+      maxPerDay: settings.rateLimitMaxPerDay,
+      minIntervalSec: settings.rateLimitMinIntervalSec,
+    };
+    const allowIntervalWait = options.allowIntervalWait === true;
+    const fixedNow = options.now;
+
+    // Prioritize most urgent signs first (smallest daysUntilFreeze, then never_sent)
+    const prioritized = [...candidates].sort((a, b) => {
+      const aUrgency = a.daysUntilFreeze ?? 9999;
+      const bUrgency = b.daysUntilFreeze ?? 9999;
+      if (aUrgency !== bUrgency) return aUrgency - bUrgency;
+      return a.id - b.id;
+    });
+
+    // Interleave across distinct (accountId, phoneHash) buckets (round-robin)
+    const buckets = new Map<string, EnrichedSignDTO[]>();
+    for (const sign of prioritized) {
+      const bucketKey = `${sign.accountId}:${hashPhone(sign.effectivePhone)}`;
+      const queue = buckets.get(bucketKey) ?? [];
+      queue.push(sign);
+      buckets.set(bucketKey, queue);
+    }
+
+    const interleaved: EnrichedSignDTO[] = [];
+    let addedInRound = true;
+    while (addedInRound) {
+      addedInRound = false;
+      for (const queue of buckets.values()) {
+        const next = queue.shift();
+        if (next) {
+          interleaved.push(next);
+          addedInRound = true;
+        }
+      }
+    }
+
+    const results: KeepAliveExecutionResult[] = [];
+    const upstreamThrottledBuckets = new Set<string>();
+
+    for (const sign of interleaved) {
+      const currentNow = fixedNow ?? new Date();
+      const phoneHash = sign.effectivePhone ? hashPhone(sign.effectivePhone) : '';
+      const bucketKey = `${sign.accountId}:${phoneHash}`;
+
+      if (phoneHash && upstreamThrottledBuckets.has(bucketKey)) {
+        results.push({
+          signId: sign.id,
+          signName: sign.signName,
+          accountName: sign.accountName,
+          deferred: true,
+          logId: 0,
+          result: {
+            success: false,
+            countsAsKeepAlive: false,
+            code: 'RATE_LIMIT_DEFERRED',
+            message: '防流控延后：同号码本轮已触发云端流控，自动顺延至下个调度窗口重试',
+            durationMs: 0,
+          },
+        });
+        continue;
+      }
+
+      if (phoneHash && sign.readyForKeepAlive) {
+        const usage = this.repo.getPhoneSendUsage(sign.accountId, phoneHash, currentNow);
+        const decision = evaluateRateLimit(usage, policy, currentNow);
+
+        if (!decision.allowed) {
+          if (decision.reason === 'min_interval' && allowIntervalWait && !fixedNow) {
+            await sleep(decision.waitMs);
+          } else {
+            results.push({
+              signId: sign.id,
+              signName: sign.signName,
+              accountName: sign.accountName,
+              deferred: true,
+              logId: 0,
+              result: {
+                success: false,
+                countsAsKeepAlive: false,
+                code: 'RATE_LIMIT_DEFERRED',
+                message: decision.message,
+                durationMs: 0,
+              },
+            });
+            continue;
+          }
+        }
+      }
+
+      const executionTime = fixedNow ?? new Date();
+      const outcome = await this.keepAliveSign(sign.id, triggerType, executionTime);
+      results.push(outcome);
+
+      if (phoneHash && outcome.result.code.includes('BUSINESS_LIMIT_CONTROL')) {
+        upstreamThrottledBuckets.add(bucketKey);
+      }
+    }
+
+    return results;
   }
 
   async keepAliveAccount(
     accountId: number,
-    triggerType: KeepAliveLogRecord['triggerType'] = 'batch'
+    triggerType: KeepAliveLogRecord['triggerType'] = 'batch',
+    options: BatchKeepAliveOptions = {}
   ): Promise<KeepAliveExecutionResult[]> {
-    const signs = this.listEnrichedSigns(accountId).filter(
+    const signs = this.listEnrichedSigns(accountId, options.now).filter(
       (s) => s.enabled && s.auditStatus === 'APPROVED'
     );
-    const results: KeepAliveExecutionResult[] = [];
-    for (const sign of signs) {
-      results.push(await this.keepAliveSign(sign.id, triggerType));
-    }
-    return results;
+    return this.executeBatchWithRateLimit(signs, triggerType, options);
   }
 
   async runDueKeepAlives(
     triggerType: KeepAliveLogRecord['triggerType'] = 'scheduled',
-    now: Date = new Date()
+    optionsOrNow: Date | BatchKeepAliveOptions = {}
   ): Promise<KeepAliveExecutionResult[]> {
-    const signs = this.listEnrichedSigns(undefined, now);
+    const options: BatchKeepAliveOptions =
+      optionsOrNow instanceof Date
+        ? { now: optionsOrNow, allowIntervalWait: triggerType === 'scheduled' }
+        : { allowIntervalWait: triggerType === 'scheduled', ...optionsOrNow };
+
+    const signs = this.listEnrichedSigns(undefined, options.now);
     const dueSigns = signs.filter(
       (s) =>
         s.enabled &&
@@ -438,11 +591,7 @@ export class KeepAliveService {
         (s.healthStatus === 'due' || s.healthStatus === 'never_sent')
     );
 
-    const results: KeepAliveExecutionResult[] = [];
-    for (const sign of dueSigns) {
-      results.push(await this.keepAliveSign(sign.id, triggerType, now));
-    }
-    return results;
+    return this.executeBatchWithRateLimit(dueSigns, triggerType, options);
   }
 
   async checkAndNotifyWarnings(now: Date = new Date()): Promise<number> {
@@ -531,6 +680,7 @@ export class KeepAliveService {
         templateCode: sign.signName === '示例科技验证码' ? 'SMS_DEMO_10001' : 'SMS_DEMO_10002',
         templateParams: sign.signName === '示例科技验证码' ? { code: '639204', minute: '5' } : { name: '管理员', product: 'SignKeeper', time: '03:00' },
         phoneMasked: maskPhone(sign.accountDefaultPhone),
+        phoneHash: hashPhone(sign.accountDefaultPhone),
         triggerType: 'scheduled',
         status: 'simulated',
         countsAsKeepalive: true,
@@ -548,4 +698,8 @@ export class KeepAliveService {
       signsSynced: r1.signsTotal + r2.signsTotal,
     };
   }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

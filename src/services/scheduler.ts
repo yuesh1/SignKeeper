@@ -59,13 +59,14 @@ export class KeepAliveScheduler {
 
     this.isExecutingKeepAlive = true;
     try {
-      const results = await this.keepAlive.runDueKeepAlives('scheduled');
+      const results = await this.keepAlive.runDueKeepAlives('scheduled', { allowIntervalWait: true });
       this.lastKeepAliveRunAt = new Date().toISOString();
       const succeeded = results.filter((r) => r.result.countsAsKeepAlive).length;
+      const deferred = results.filter((r) => r.deferred).length;
       this.lastRunSummary =
         results.length === 0
           ? '定时巡检完成：当前无到期签名'
-          : `定时保活完成：共处理 ${results.length} 个签名，成功 ${succeeded} 个`;
+          : `定时保活完成：成功 ${succeeded} 个${deferred > 0 ? `，防流控错峰延后 ${deferred} 个` : ''}（共 ${results.length} 个）`;
     } catch (error) {
       this.lastKeepAliveRunAt = new Date().toISOString();
       this.lastRunSummary = `定时保活异常：${error instanceof Error ? error.message : '未知错误'}`;

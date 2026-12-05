@@ -248,6 +248,26 @@
                 <span class="form-hint">距离下次自动保活不足该天数时高亮提示并发送预警通知。</span>
               </div>
               <div class="form-field">
+                <label for="set-stagger">多签名自动错峰跨度（天）</label>
+                <input type="number" class="input" id="set-stagger" min="0" max="60" value="14" />
+                <span class="form-hint">按签名自动将下次保活时间向前打散 0~N 天（绝不超过设定周期），避免多个签名集中到期。</span>
+              </div>
+              <div class="form-field">
+                <label for="set-min-interval">同号码最小发送间隔（秒）</label>
+                <input type="number" class="input" id="set-min-interval" min="0" max="3600" value="65" />
+                <span class="form-hint">阿里云默认限制同号码 1 条/分钟，建议设为 65 秒（设为 0 关闭）。</span>
+              </div>
+              <div class="form-field">
+                <label for="set-max-hour">同号码每小时发送上限（条）</label>
+                <input type="number" class="input" id="set-max-hour" min="0" max="100" value="3" />
+                <span class="form-hint">阿里云默认限制 5 条/小时，超出配额的签名将自动顺延至下个整点补发。</span>
+              </div>
+              <div class="form-field">
+                <label for="set-max-day">同号码每日发送上限（条）</label>
+                <input type="number" class="input" id="set-max-day" min="0" max="500" value="8" />
+                <span class="form-hint">阿里云默认限制 10 条/天，超出配额自动顺延至次日补发，优先保活最临期签名。</span>
+              </div>
+              <div class="form-field">
                 <label class="checkbox-row">
                   <input type="checkbox" id="set-scheduler-enabled" checked />
                   <span>开启内置定时自动保活（按 SCHEDULER_CRON 自动执行到期签名）</span>

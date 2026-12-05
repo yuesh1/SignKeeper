@@ -488,6 +488,10 @@
     if (ov) {
       document.getElementById('set-cycle').value = ov.settings.defaultCycleDays;
       document.getElementById('set-warning').value = ov.settings.warningThresholdDays;
+      document.getElementById('set-stagger').value = ov.settings.staggerSpreadDays;
+      document.getElementById('set-min-interval').value = ov.settings.rateLimitMinIntervalSec;
+      document.getElementById('set-max-hour').value = ov.settings.rateLimitMaxPerHour;
+      document.getElementById('set-max-day').value = ov.settings.rateLimitMaxPerDay;
       document.getElementById('set-scheduler-enabled').checked = ov.settings.schedulerEnabled;
       document.getElementById('set-autosync-enabled').checked = ov.settings.autoSyncEnabled;
 
@@ -710,13 +714,15 @@
 
   async function runDueKeepAlives() {
     try {
-      toast('正在对所有到期及待首次保活签名发送保活短信...', 'info');
+      toast('正在按防流控错峰策略对到期签名发送保活短信...', 'info');
       const res = await api('/api/keepalive/due', { method: 'POST' });
       if (res.results.length === 0) {
         toast('当前没有到期或待首次保活的签名', 'info');
       } else {
-        const okCount = res.results.filter((r) => r.result.countsAsKeepAlive).length;
-        toast(`批量保活完成：${okCount}/${res.results.length} 个签名保活成功`, okCount > 0 ? 'ok' : 'error');
+        const okCount = res.summary?.succeeded ?? res.results.filter((r) => r.result.countsAsKeepAlive).length;
+        const deferred = res.summary?.deferred ?? res.results.filter((r) => r.deferred).length;
+        const suffix = deferred > 0 ? `，${deferred} 个触发防流控已自动延后错峰补发` : '';
+        toast(`批量保活完成：成功 ${okCount}/${res.results.length} 个${suffix}`, okCount > 0 ? 'ok' : 'info');
       }
       await refreshAll();
     } catch (err) {
@@ -938,11 +944,15 @@
         body: JSON.stringify({
           defaultCycleDays: Number(document.getElementById('set-cycle').value),
           warningThresholdDays: Number(document.getElementById('set-warning').value),
+          staggerSpreadDays: Number(document.getElementById('set-stagger').value),
+          rateLimitMinIntervalSec: Number(document.getElementById('set-min-interval').value),
+          rateLimitMaxPerHour: Number(document.getElementById('set-max-hour').value),
+          rateLimitMaxPerDay: Number(document.getElementById('set-max-day').value),
           schedulerEnabled: document.getElementById('set-scheduler-enabled').checked,
           autoSyncEnabled: document.getElementById('set-autosync-enabled').checked,
         }),
       });
-      toast('全局保活策略已保存', 'ok');
+      toast('全局保活与防流控策略已保存', 'ok');
       await refreshAll();
     } catch (err) {
       toast(err.message, 'error');
@@ -1006,8 +1016,10 @@
       } else if (action === 'keepalive-account') {
         btn.disabled = true;
         const res = await api(`/api/accounts/${id}/keepalive`, { method: 'POST' });
-        const ok = res.results.filter((r) => r.result.countsAsKeepAlive).length;
-        toast(`账号保活完成：${ok}/${res.results.length} 个签名成功`, ok > 0 ? 'ok' : 'error');
+        const ok = res.summary?.succeeded ?? res.results.filter((r) => r.result.countsAsKeepAlive).length;
+        const deferred = res.summary?.deferred ?? res.results.filter((r) => r.deferred).length;
+        const suffix = deferred > 0 ? `，${deferred} 个触发防流控已自动延后错峰补发` : '';
+        toast(`账号保活完成：成功 ${ok}/${res.results.length} 个${suffix}`, ok > 0 ? 'ok' : 'info');
         await refreshAll();
       } else if (action === 'view-templates') {
         openTemplatesModal(id);

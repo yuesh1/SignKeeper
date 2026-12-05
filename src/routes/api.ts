@@ -80,6 +80,10 @@ const updateSettingsSchema = z.object({
   freezeWindowDays: z.coerce.number().int().min(30).max(365).optional(),
   autoSyncEnabled: z.boolean().optional(),
   schedulerEnabled: z.boolean().optional(),
+  rateLimitMaxPerHour: z.coerce.number().int().min(0).max(100).optional(),
+  rateLimitMaxPerDay: z.coerce.number().int().min(0).max(500).optional(),
+  rateLimitMinIntervalSec: z.coerce.number().int().min(0).max(3600).optional(),
+  staggerSpreadDays: z.coerce.number().int().min(0).max(60).optional(),
 });
 
 export interface ApiDependencies {
@@ -266,8 +270,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
       res.status(400).json({ error: '无效的账号 ID' });
       return;
     }
-    const results = await keepAlive.keepAliveAccount(id, 'batch');
-    res.json({ results });
+    const results = await keepAlive.keepAliveAccount(id, 'batch', { allowIntervalWait: false });
+    const succeeded = results.filter((r) => r.result.countsAsKeepAlive).length;
+    const deferred = results.filter((r) => r.deferred).length;
+    res.json({
+      results,
+      summary: { total: results.length, succeeded, deferred, failed: results.length - succeeded - deferred },
+    });
   });
 
   // ==================== Signs & Templates ====================
@@ -315,8 +324,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
   });
 
   router.post('/keepalive/due', async (_req: Request, res: Response) => {
-    const results = await keepAlive.runDueKeepAlives('batch');
-    res.json({ results });
+    const results = await keepAlive.runDueKeepAlives('batch', { allowIntervalWait: false });
+    const succeeded = results.filter((r) => r.result.countsAsKeepAlive).length;
+    const deferred = results.filter((r) => r.deferred).length;
+    res.json({
+      results,
+      summary: { total: results.length, succeeded, deferred, failed: results.length - succeeded - deferred },
+    });
   });
 
   router.get('/templates', (req: Request, res: Response) => {

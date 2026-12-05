@@ -58,19 +58,22 @@ describe('SignKeeper REST API end-to-end', () => {
 
     // Test single-sign configuration update & manual keep-alive
     const signsList = (await fetch(`${baseUrl}/api/signs`).then((r) => r.json())) as {
-      signs: Array<{ id: number; signName: string; auditStatus: string }>;
+      signs: Array<{ id: number; accountId: number; signName: string; auditStatus: string; healthStatus: string }>;
     };
-    const approvedSign = signsList.signs.find((s) => s.auditStatus === 'APPROVED');
-    expect(approvedSign).toBeDefined();
+    const healthySign = signsList.signs.find(
+      (s) => s.auditStatus === 'APPROVED' && s.healthStatus === 'healthy'
+    );
+    expect(healthySign).toBeDefined();
 
-    const patchSignRes = await fetch(`${baseUrl}/api/signs/${approvedSign!.id}`, {
+    const patchSignRes = await fetch(`${baseUrl}/api/signs/${healthySign!.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ cycleDaysOverride: 120 }),
     });
     expect(patchSignRes.status).toBe(200);
 
-    const singleKeepAliveRes = await fetch(`${baseUrl}/api/signs/${approvedSign!.id}/keepalive`, {
+    // Send one manual keep-alive on Account A's phone (starts 65s cooldown for Account A's phone)
+    const singleKeepAliveRes = await fetch(`${baseUrl}/api/signs/${healthySign!.id}/keepalive`, {
       method: 'POST',
     });
     expect(singleKeepAliveRes.status).toBe(200);
@@ -82,12 +85,43 @@ describe('SignKeeper REST API end-to-end', () => {
     expect(singleJson.sign.effectiveCycleDays).toBe(120);
     expect(singleJson.sign.healthStatus).toBe('healthy');
 
-    // Run remaining due keep-alives
-    const dueRes = (await fetch(`${baseUrl}/api/keepalive/due`, { method: 'POST' }).then((r) =>
+    // Immediately running due keep-alives under default 65s min-interval:
+    // Account B's due sign (different phone) succeeds, while Account A's due sign (same phone) is cleanly deferred!
+    const dueWithLimitRes = (await fetch(`${baseUrl}/api/keepalive/due`, { method: 'POST' }).then((r) =>
       r.json()
-    )) as { results: Array<{ result: { countsAsKeepAlive: boolean } }> };
-    expect(dueRes.results.length).toBeGreaterThanOrEqual(1);
-    expect(dueRes.results.every((r) => r.result.countsAsKeepAlive)).toBe(true);
+    )) as {
+      results: Array<{ deferred?: boolean; result: { countsAsKeepAlive: boolean; code: string } }>;
+      summary: { total: number; succeeded: number; deferred: number };
+    };
+    expect(dueWithLimitRes.summary.succeeded).toBe(1);
+    expect(dueWithLimitRes.summary.deferred).toBe(1);
+    expect(dueWithLimitRes.results.some((r) => r.deferred && r.result.code === 'RATE_LIMIT_DEFERRED')).toBe(true);
+
+    // Relax min-interval to 0 and set hourly cap to 2, then verify remaining due sign completes
+    const updateSettingsRes = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rateLimitMinIntervalSec: 0, rateLimitMaxPerHour: 2 }),
+    });
+    expect(updateSettingsRes.status).toBe(200);
+
+    const dueRemainingRes = (await fetch(`${baseUrl}/api/keepalive/due`, { method: 'POST' }).then((r) =>
+      r.json()
+    )) as {
+      summary: { succeeded: number; deferred: number };
+    };
+    expect(dueRemainingRes.summary.succeeded).toBe(1);
+    expect(dueRemainingRes.summary.deferred).toBe(0);
+
+    // Now Account A has used 2/2 hourly quota — batch keep-alive on Account A must defer all 3 signs!
+    const accBatchRes = (await fetch(`${baseUrl}/api/accounts/${healthySign!.accountId}/keepalive`, {
+      method: 'POST',
+    }).then((r) => r.json())) as {
+      summary: { total: number; succeeded: number; deferred: number };
+    };
+    expect(accBatchRes.summary.total).toBe(3);
+    expect(accBatchRes.summary.succeeded).toBe(0);
+    expect(accBatchRes.summary.deferred).toBe(3);
 
     // Verify due count dropped to 0 and logs recorded
     const overviewAfter = (await fetch(`${baseUrl}/api/overview`).then((r) => r.json())) as {
@@ -98,7 +132,7 @@ describe('SignKeeper REST API end-to-end', () => {
     const logs = (await fetch(`${baseUrl}/api/logs`).then((r) => r.json())) as {
       logs: Array<{ signName: string; countsAsKeepalive: boolean }>;
     };
-    expect(logs.logs.length).toBeGreaterThanOrEqual(2);
+    expect(logs.logs.length).toBeGreaterThanOrEqual(3);
 
     // Verify Webhook CRUD hides raw secret/URL
     const whCreate = await fetch(`${baseUrl}/api/webhooks`, {

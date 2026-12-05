@@ -86,6 +86,7 @@ function migrateSchema(db: DatabaseSync): void {
       template_code TEXT NOT NULL DEFAULT '',
       template_params_json TEXT NOT NULL DEFAULT '{}',
       phone_masked TEXT NOT NULL DEFAULT '',
+      phone_hash TEXT NOT NULL DEFAULT '',
       trigger_type TEXT NOT NULL DEFAULT 'manual',
       status TEXT NOT NULL,
       counts_as_keepalive INTEGER NOT NULL DEFAULT 0,
@@ -123,4 +124,13 @@ function migrateSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_logs_created ON keepalive_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_logs_sign ON keepalive_logs(sign_id);
   `);
+
+  // Safe additive migration for existing SQLite databases created before phone_hash
+  const logColumns = db.prepare('PRAGMA table_info(keepalive_logs)').all() as Array<{ name: string }>;
+  if (!logColumns.some((col) => col.name === 'phone_hash')) {
+    db.exec("ALTER TABLE keepalive_logs ADD COLUMN phone_hash TEXT NOT NULL DEFAULT '';");
+  }
+  db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_logs_rate_limit ON keepalive_logs(account_id, phone_hash, created_at DESC);'
+  );
 }
