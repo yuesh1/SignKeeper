@@ -1,0 +1,126 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+export function openDatabase(dbPath: string): DatabaseSync {
+  if (dbPath !== ':memory:') {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  }
+
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+
+  migrateSchema(db);
+  return db;
+}
+
+function migrateSchema(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS accounts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      provider TEXT NOT NULL DEFAULT 'aliyun',
+      access_key_id TEXT NOT NULL,
+      access_key_secret_enc TEXT NOT NULL,
+      region TEXT NOT NULL DEFAULT 'cn-hangzhou',
+      default_phone TEXT NOT NULL DEFAULT '',
+      default_template_code TEXT NOT NULL DEFAULT '',
+      cycle_days INTEGER NOT NULL DEFAULT 150,
+      auto_discover INTEGER NOT NULL DEFAULT 1,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      last_sync_at TEXT,
+      last_sync_status TEXT,
+      last_sync_message TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS signs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id INTEGER NOT NULL,
+      sign_name TEXT NOT NULL,
+      audit_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+      raw_status TEXT NOT NULL DEFAULT '',
+      business_type TEXT NOT NULL DEFAULT '',
+      remote_created_at TEXT,
+      reject_reason TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      phone_override TEXT,
+      template_code_override TEXT,
+      template_params_override TEXT,
+      cycle_days_override INTEGER,
+      last_keepalive_at TEXT,
+      next_keepalive_at TEXT,
+      last_result_code TEXT,
+      last_result_message TEXT,
+      synced_at TEXT NOT NULL,
+      UNIQUE(account_id, sign_name),
+      FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS templates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id INTEGER NOT NULL,
+      template_code TEXT NOT NULL,
+      template_name TEXT NOT NULL DEFAULT '',
+      template_content TEXT NOT NULL DEFAULT '',
+      template_type TEXT NOT NULL DEFAULT '',
+      audit_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+      associated_sign_name TEXT,
+      variables_json TEXT NOT NULL DEFAULT '[]',
+      remote_created_at TEXT,
+      synced_at TEXT NOT NULL,
+      UNIQUE(account_id, template_code),
+      FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS keepalive_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id INTEGER NOT NULL,
+      account_name TEXT NOT NULL,
+      provider TEXT NOT NULL,
+      sign_id INTEGER,
+      sign_name TEXT NOT NULL,
+      template_code TEXT NOT NULL DEFAULT '',
+      template_params_json TEXT NOT NULL DEFAULT '{}',
+      phone_masked TEXT NOT NULL DEFAULT '',
+      trigger_type TEXT NOT NULL DEFAULT 'manual',
+      status TEXT NOT NULL,
+      counts_as_keepalive INTEGER NOT NULL DEFAULT 0,
+      code TEXT NOT NULL DEFAULT '',
+      message TEXT NOT NULL DEFAULT '',
+      request_id TEXT,
+      biz_id TEXT,
+      duration_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS webhooks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      type TEXT NOT NULL,
+      url_enc TEXT NOT NULL,
+      secret_enc TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      notify_on_success INTEGER NOT NULL DEFAULT 1,
+      notify_on_failure INTEGER NOT NULL DEFAULT 1,
+      notify_on_warning INTEGER NOT NULL DEFAULT 1,
+      last_status TEXT,
+      last_sent_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_signs_account ON signs(account_id);
+    CREATE INDEX IF NOT EXISTS idx_signs_next_keepalive ON signs(next_keepalive_at);
+    CREATE INDEX IF NOT EXISTS idx_templates_account ON templates(account_id);
+    CREATE INDEX IF NOT EXISTS idx_logs_created ON keepalive_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_logs_sign ON keepalive_logs(sign_id);
+  `);
+}

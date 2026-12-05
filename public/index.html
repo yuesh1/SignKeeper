@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SignKeeper — 开源多账号云短信签名自动保活平台</title>
+  <meta name="description" content="SignKeeper 是一款开源自托管的多账号云短信签名保活管理工具，通过 AccessKey 自动同步全量签名与模板，定时发送保活短信，防止阿里云等平台 180 天未活跃冻结。" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a href="#signatures" class="brand" id="brand-home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </span>
+        <span>SignKeeper</span>
+        <span class="brand-sub">Open Source</span>
+      </a>
+
+      <nav class="nav-tabs" aria-label="主导航">
+        <button class="nav-tab active" data-tab="signatures" id="tab-signatures">签名保活</button>
+        <button class="nav-tab" data-tab="accounts" id="tab-accounts">云账号</button>
+        <button class="nav-tab" data-tab="logs" id="tab-logs">保活日志</button>
+        <button class="nav-tab" data-tab="settings" id="tab-settings">通知与设置</button>
+        <button class="nav-tab" data-tab="guide" id="tab-guide">开源部署指南</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <span class="badge badge-info hidden" id="demo-indicator">演示模式</span>
+        <button class="btn btn-sm hidden" id="btn-logout">退出登录</button>
+        <a class="github-link" href="https://github.com/yuesh1/SignKeeper" target="_blank" rel="noopener noreferrer" id="link-github">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.76 2.69 1.25 3.35.96.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.29 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.62 1.59.23 2.76.11 3.05.74.8 1.18 1.83 1.18 3.09 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+          </svg>
+          <span class="github-label">GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container" id="main-app">
+    <!-- ==================== VIEW 1: Signatures ==================== -->
+    <section id="view-signatures">
+      <div class="page-header">
+        <div>
+          <h1>短信签名保活监控</h1>
+          <p class="page-subtitle">通过 AccessKey 自动拉取多账号下全部签名与模板，默认每 150 天发送 1 条保活短信，远离 180 天冻结红线。</p>
+        </div>
+        <div class="header-actions">
+          <button class="btn" id="btn-sync-all">同步全部账号</button>
+          <button class="btn btn-soft" id="btn-run-due">一键保活到期签名</button>
+          <button class="btn btn-primary" id="btn-quick-add-account">+ 添加云账号</button>
+        </div>
+      </div>
+
+      <div class="metric-strip" id="metric-strip">
+        <div class="metric-cell">
+          <div class="metric-label">监控中签名</div>
+          <div class="metric-value tnum" id="stat-monitored">0</div>
+          <div class="metric-meta" id="stat-total-meta">共 0 个签名</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">需关注 / 即将到期</div>
+          <div class="metric-value warn tnum" id="stat-attention">0</div>
+          <div class="metric-meta" id="stat-due-meta">其中 0 个已到期或待首次保活</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">活跃健康签名</div>
+          <div class="metric-value ok tnum" id="stat-healthy">0</div>
+          <div class="metric-meta">距 180 天冻结安全缓冲充足</div>
+        </div>
+        <div class="metric-cell">
+          <div class="metric-label">已接入云账号</div>
+          <div class="metric-value tnum" id="stat-accounts">0</div>
+          <div class="metric-meta" id="stat-scheduler-meta">定时调度运行中</div>
+        </div>
+      </div>
+
+      <div id="onboarding-box" class="onboarding hidden">
+        <h2>还没有接入云短信账号</h2>
+        <p>只需配置阿里云 RAM 只读+发信 AccessKey，SignKeeper 将自动拉取您名下所有短信签名与模板，并按自定义周期（默认 150 天）自动保活。也可以先一键加载演示沙盒体验完整流程。</p>
+        <div class="onboarding-actions">
+          <button class="btn btn-primary" id="btn-onboard-add">添加阿里云账号</button>
+          <button class="btn btn-soft" id="btn-onboard-demo">一键加载演示沙盒 (Demo)</button>
+        </div>
+      </div>
+
+      <div class="panel" id="signs-panel">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <input type="search" class="input search-input" id="filter-search" placeholder="搜索签名名称、账号或模板..." />
+            <select class="select" id="filter-account" aria-label="按云账号筛选">
+              <option value="">全部云账号</option>
+            </select>
+          </div>
+          <div class="filter-pills" id="filter-status-pills" role="group" aria-label="按保活状态筛选">
+            <button class="filter-pill active" data-status="all">全部</button>
+            <button class="filter-pill" data-status="action">需处理</button>
+            <button class="filter-pill" data-status="warning">即将到期</button>
+            <button class="filter-pill" data-status="healthy">健康</button>
+            <button class="filter-pill" data-status="inactive">未过审/暂停</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>短信签名 / 所属账号</th>
+                <th>审核状态</th>
+                <th>180 天活跃度与下次保活</th>
+                <th>保活模板与参数预览</th>
+                <th>接收号码</th>
+                <th style="text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="signs-tbody">
+              <tr><td colspan="6" class="empty-cell">加载中...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: Accounts ==================== -->
+    <section id="view-accounts" class="hidden">
+      <div class="page-header">
+        <div>
+          <h1>多账号管理</h1>
+          <p class="page-subtitle">集中管理多个云厂商账号的 AccessKey（本地 AES-256-GCM 加密存储），自动发现账号下新增的短信签名。</p>
+        </div>
+        <div class="header-actions">
+          <button class="btn btn-soft" id="btn-seed-demo">加载演示账号</button>
+          <button class="btn btn-primary" id="btn-add-account">+ 新增云账号</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">已配置账号列表</h2>
+          <button class="btn btn-sm" id="btn-accounts-sync-all">全部重新同步</button>
+        </div>
+        <div class="accounts-list" id="accounts-list">
+          <div class="empty-cell">加载中...</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">多云厂商适配架构（开源可扩展）</h2>
+          <a href="https://github.com/yuesh1/SignKeeper/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" class="btn btn-sm">查看扩展指南</a>
+        </div>
+        <div class="panel-body">
+          <div class="provider-grid" id="providers-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: Logs ==================== -->
+    <section id="view-logs" class="hidden">
+      <div class="page-header">
+        <div>
+          <h1>保活发送记录</h1>
+          <p class="page-subtitle">保留每次定时保活与手动测试的完整回执（含阿里云 RequestId / BizId / 响应状态与耗时）。</p>
+        </div>
+        <div class="header-actions">
+          <select class="select" id="logs-account-filter" aria-label="按账号筛选日志">
+            <option value="">全部账号</option>
+          </select>
+          <button class="btn" id="btn-refresh-logs">刷新记录</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>云账号 / 签名</th>
+                <th>模板与接收号</th>
+                <th>触发方式</th>
+                <th>结果</th>
+                <th>回执详情</th>
+              </tr>
+            </thead>
+            <tbody id="logs-tbody">
+              <tr><td colspan="6" class="empty-cell">暂无保活记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: Settings & Webhooks ==================== -->
+    <section id="view-settings" class="hidden">
+      <div class="page-header">
+        <div>
+          <h1>通知渠道与全局策略</h1>
+          <p class="page-subtitle">配置钉钉、飞书、企业微信或自定义 Webhook 通知，并调整默认保活周期与定时任务策略。</p>
+        </div>
+        <div class="header-actions">
+          <button class="btn btn-primary" id="btn-add-webhook">+ 添加 Webhook</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">Webhook 通知渠道</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>渠道名称</th>
+                <th>类型</th>
+                <th>通知事件</th>
+                <th>最近状态</th>
+                <th style="text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="webhooks-tbody">
+              <tr><td colspan="5" class="empty-cell">暂未配置 Webhook 通知</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">保活策略与定时调度</h2>
+        </div>
+        <div class="panel-body">
+          <form id="settings-form">
+            <div class="form-grid">
+              <div class="form-field">
+                <label for="set-cycle">默认保活周期（天）</label>
+                <input type="number" class="input" id="set-cycle" min="1" max="175" value="150" />
+                <span class="form-hint">阿里云 180 天无发送将冻结签名，建议设为 150 天（预留 30 天容错缓冲）。</span>
+              </div>
+              <div class="form-field">
+                <label for="set-warning">临期预警提前天数</label>
+                <input type="number" class="input" id="set-warning" min="1" max="90" value="15" />
+                <span class="form-hint">距离下次自动保活不足该天数时高亮提示并发送预警通知。</span>
+              </div>
+              <div class="form-field">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="set-scheduler-enabled" checked />
+                  <span>开启内置定时自动保活（按 SCHEDULER_CRON 自动执行到期签名）</span>
+                </label>
+              </div>
+              <div class="form-field">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="set-autosync-enabled" checked />
+                  <span>开启每日自动同步云端签名与模板（自动纳管新过审签名）</span>
+                </label>
+              </div>
+            </div>
+            <div style="margin-top:16px; display:flex; justify-content:flex-end;">
+              <button type="submit" class="btn btn-primary" id="btn-save-settings">保存全局设置</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">运行与安全状态</h2>
+        </div>
+        <div class="panel-body">
+          <div class="security-grid" id="security-status-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 5: Open Source Guide ==================== -->
+    <section id="view-guide" class="hidden">
+      <div class="page-header">
+        <div>
+          <h1>开源部署与最小权限指南</h1>
+          <p class="page-subtitle">SignKeeper 采用 MIT 协议完全开源，数据与密钥完全保存在您的自有服务器本地 SQLite 中。</p>
+        </div>
+        <div class="header-actions">
+          <a class="btn btn-primary" href="https://github.com/yuesh1/SignKeeper" target="_blank" rel="noopener noreferrer">前往 GitHub 仓库</a>
+        </div>
+      </div>
+
+      <div class="guide-grid">
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">Docker Compose 一键自托管部署</h2></div>
+          <div class="panel-body">
+            <p style="margin-top:0; color:var(--ink-secondary);">无需外部数据库，一条命令即可在任意 Linux/NAS/云服务器运行，数据自动持久化至本地卷。</p>
+            <div style="position:relative;">
+              <pre class="code-block" id="code-docker">git clone https://github.com/yuesh1/SignKeeper.git
+cd SignKeeper
+docker compose up -d</pre>
+              <button class="copy-btn" data-copy="code-docker">复制</button>
+            </div>
+            <ul class="guide-list">
+              <li>默认端口 <code class="mono">3080</code>，可通过 <code class="mono">ADMIN_PASSWORD</code> 开启控制台登录保护。</li>
+              <li>所有 AccessKeySecret 均通过 <code class="mono">AES-256-GCM</code> 加密落盘，前端永不明文回显。</li>
+              <li>支持 <code class="mono">DEMO_MODE=true</code> 零凭证体验完整交互流程。</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h2 class="panel-title">阿里云 RAM 最小权限策略（强烈推荐）</h2></div>
+          <div class="panel-body">
+            <p style="margin-top:0; color:var(--ink-secondary);">切勿使用主账号 AccessKey。建议在阿里云 RAM 控制台创建子账号，仅授予以下 3 个短信接口权限：</p>
+            <div style="position:relative;">
+              <pre class="code-block" id="code-ram">{
+  "Version": "1",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "dysms:QuerySmsSignList",
+        "dysms:QuerySmsTemplateList",
+        "dysms:SendSms"
+      ],
+      "Resource": "*"
+    }
+  ]
+}</pre>
+              <button class="copy-btn" data-copy="code-ram">复制</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head"><h2 class="panel-title">保活原理与 180 天规则说明</h2></div>
+        <div class="panel-body">
+          <ul class="guide-list" style="margin-top:0;">
+            <li><strong>触发冻结原因</strong>：阿里云短信签名在近 180 天内没有任何发送记录时，将被平台按签名维度自动冻结为“不可用”。</li>
+            <li><strong>保活机制</strong>：SignKeeper 定期调用 <code class="mono">QuerySmsSignList</code> 与 <code class="mono">QuerySmsTemplateList</code> 自动同步您每个账号下的全部已过审签名和模板。</li>
+            <li><strong>安全缓冲期</strong>：默认每 <strong>150 天</strong> 自动对每个签名调用一次 <code class="mono">SendSms</code> 发送保活短信，提前 30 天刷新活跃度，并自动识别模板中的 <code class="mono">${code}</code> 等变量。</li>
+            <li><strong>多云可扩展</strong>：核心遵循标准 <code class="mono">SmsProvider</code> 接口，已内置阿里云完整实现，并预留腾讯云、华为云适配层，欢迎提交 PR！</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== Modal: Add / Edit Account ==================== -->
+  <div class="modal-backdrop hidden" id="modal-account" role="dialog" aria-modal="true" aria-labelledby="modal-account-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modal-account-title">添加云短信账号</h3>
+        <button class="modal-close" data-close-modal="modal-account" aria-label="关闭">&times;</button>
+      </div>
+      <form id="form-account">
+        <div class="modal-body">
+          <input type="hidden" id="acc-id" />
+          <div id="acc-test-banner" class="status-banner hidden"></div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label for="acc-name">账号备注名称 *</label>
+              <input type="text" class="input" id="acc-name" required placeholder="例如：主公司阿里云账号" />
+            </div>
+            <div class="form-field">
+              <label for="acc-provider">云服务商 *</label>
+              <select class="select" id="acc-provider">
+                <option value="aliyun">阿里云短信服务 (Aliyun SMS)</option>
+                <option value="demo">演示沙盒环境 (Demo Sandbox)</option>
+                <option value="tencent">腾讯云短信（适配层预留）</option>
+                <option value="huawei">华为云短信（适配层预留）</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label for="acc-ak-id">AccessKey ID *</label>
+              <input type="text" class="input mono" id="acc-ak-id" required placeholder="LTAI5t..." autocomplete="off" />
+            </div>
+            <div class="form-field">
+              <label for="acc-ak-secret">AccessKey Secret <span id="acc-secret-req">*</span></label>
+              <input type="password" class="input mono" id="acc-ak-secret" placeholder="本地 AES-256-GCM 加密存储" autocomplete="new-password" />
+              <span class="form-hint" id="acc-secret-hint">编辑时留空表示不修改已保存密钥</span>
+            </div>
+            <div class="form-field">
+              <label for="acc-phone">默认保活接收手机号</label>
+              <input type="text" class="input mono" id="acc-phone" placeholder="例如：13800138000" />
+              <span class="form-hint">用于接收保活短信的运维/自有手机号</span>
+            </div>
+            <div class="form-field">
+              <label for="acc-cycle">默认保活周期（天）</label>
+              <input type="number" class="input" id="acc-cycle" min="1" max="175" value="150" />
+              <span class="form-hint">范围 1~175 天，建议 150 天</span>
+            </div>
+            <div class="form-field">
+              <label for="acc-region">地域 (RegionId)</label>
+              <input type="text" class="input mono" id="acc-region" value="cn-hangzhou" />
+            </div>
+            <div class="form-field">
+              <label for="acc-tpl">默认兜底模板 Code（可选）</label>
+              <input type="text" class="input mono" id="acc-tpl" placeholder="留空则自动匹配已过审模板" />
+            </div>
+            <div class="form-field full">
+              <div class="checkbox-group">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="acc-auto-discover" checked />
+                  <span>自动纳管新发现的已过审签名</span>
+                </label>
+                <label class="checkbox-row">
+                  <input type="checkbox" id="acc-enabled" checked />
+                  <span>启用该账号保活</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" id="btn-test-account">测试连通性</button>
+          <button type="button" class="btn" data-close-modal="modal-account">取消</button>
+          <button type="submit" class="btn btn-primary" id="btn-save-account">保存并同步签名</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== Modal: Configure Sign ==================== -->
+  <div class="modal-backdrop hidden" id="modal-sign" role="dialog" aria-modal="true" aria-labelledby="modal-sign-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modal-sign-title">配置签名保活参数</h3>
+        <button class="modal-close" data-close-modal="modal-sign" aria-label="关闭">&times;</button>
+      </div>
+      <form id="form-sign">
+        <div class="modal-body">
+          <input type="hidden" id="sign-id" />
+          <div class="form-grid">
+            <div class="form-field full">
+              <label class="checkbox-row">
+                <input type="checkbox" id="sign-enabled" />
+                <span>启用该签名的自动定时保活</span>
+              </label>
+            </div>
+            <div class="form-field">
+              <label for="sign-phone">独立接收手机号（留空用账号默认）</label>
+              <input type="text" class="input mono" id="sign-phone" placeholder="留空继承账号默认手机号" />
+            </div>
+            <div class="form-field">
+              <label for="sign-cycle">独立保活周期（天，留空用账号默认）</label>
+              <input type="number" class="input" id="sign-cycle" min="1" max="175" placeholder="例如：150" />
+            </div>
+            <div class="form-field full">
+              <label for="sign-template">指定短信模板（留空自动匹配关联模板）</label>
+              <select class="select" id="sign-template"></select>
+            </div>
+            <div class="form-field full">
+              <label for="sign-params">自定义模板变量 JSON（留空自动识别并生成）</label>
+              <textarea class="textarea mono" id="sign-params" rows="3" placeholder='例如：{"code": "123456"}'></textarea>
+              <span class="form-hint" id="sign-vars-hint">自动识别模板变量后会自动生成合法测试值</span>
+            </div>
+            <div class="form-field full">
+              <label>保活短信预览</label>
+              <div class="preview-box" id="sign-preview-box">暂无模板预览</div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-close-modal="modal-sign">取消</button>
+          <button type="submit" class="btn btn-primary">保存配置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== Modal: Account Templates Viewer ==================== -->
+  <div class="modal-backdrop hidden" id="modal-templates" role="dialog" aria-modal="true" aria-labelledby="modal-templates-title">
+    <div class="modal" style="max-width:720px;">
+      <div class="modal-header">
+        <h3 id="modal-templates-title">账号已同步模板列表</h3>
+        <button class="modal-close" data-close-modal="modal-templates" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body" id="templates-modal-body"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close-modal="modal-templates">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== Modal: Add Webhook ==================== -->
+  <div class="modal-backdrop hidden" id="modal-webhook" role="dialog" aria-modal="true" aria-labelledby="modal-webhook-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="modal-webhook-title">添加 Webhook 通知渠道</h3>
+        <button class="modal-close" data-close-modal="modal-webhook" aria-label="关闭">&times;</button>
+      </div>
+      <form id="form-webhook">
+        <div class="modal-body">
+          <div class="form-grid">
+            <div class="form-field">
+              <label for="wh-name">渠道名称 *</label>
+              <input type="text" class="input" id="wh-name" required placeholder="例如：运维告警群" />
+            </div>
+            <div class="form-field">
+              <label for="wh-type">平台类型 *</label>
+              <select class="select" id="wh-type">
+                <option value="dingtalk">钉钉机器人 (DingTalk)</option>
+                <option value="feishu">飞书机器人 (Feishu / Lark)</option>
+                <option value="wecom">企业微信机器人 (WeCom)</option>
+                <option value="custom">自定义 JSON Webhook</option>
+              </select>
+            </div>
+            <div class="form-field full">
+              <label for="wh-url">Webhook URL *</label>
+              <input type="url" class="input mono" id="wh-url" required placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
+            </div>
+            <div class="form-field full">
+              <label for="wh-secret">加签密钥 Secret（可选，支持钉钉/飞书签名校验）</label>
+              <input type="password" class="input mono" id="wh-secret" placeholder="SEC..." autocomplete="new-password" />
+            </div>
+            <div class="form-field full">
+              <label>触发通知事件</label>
+              <div class="checkbox-group">
+                <label class="checkbox-row"><input type="checkbox" id="wh-on-success" checked /> 保活成功</label>
+                <label class="checkbox-row"><input type="checkbox" id="wh-on-failure" checked /> 保活失败</label>
+                <label class="checkbox-row"><input type="checkbox" id="wh-on-warning" checked /> 临期预警</label>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" data-close-modal="modal-webhook">取消</button>
+          <button type="submit" class="btn btn-primary">保存渠道</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== Modal: Admin Login Gate ==================== -->
+  <div class="modal-backdrop hidden" id="modal-login" role="dialog" aria-modal="true" aria-labelledby="modal-login-title">
+    <div class="modal" style="max-width:400px;">
+      <div class="modal-header">
+        <h3 id="modal-login-title">登录 SignKeeper 控制台</h3>
+      </div>
+      <form id="form-login">
+        <div class="modal-body">
+          <p style="margin-top:0; color:var(--ink-secondary); font-size:13px;">当前实例已开启 <code class="mono">ADMIN_PASSWORD</code> 访问保护，请输入管理密码继续。</p>
+          <div id="login-error" class="status-banner error hidden"></div>
+          <div class="form-field">
+            <label for="login-password">管理密码</label>
+            <input type="password" class="input" id="login-password" required autofocus placeholder="输入管理密码" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="submit" class="btn btn-primary" style="width:100%;">验证并进入</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

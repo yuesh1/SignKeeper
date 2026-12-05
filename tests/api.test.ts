@@ -1,0 +1,165 @@
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createApp, type AppRuntime } from '../src/app.js';
+import type { AppConfig } from '../src/config.js';
+
+function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    port: 0,
+    dataDir: '/tmp/signkeeper-test',
+    dbPath: ':memory:',
+    encryptionKey: 'test-encryption-key-for-api-suite',
+    schedulerCron: '0 * * * *',
+    syncCron: '0 3 * * *',
+    demoMode: false,
+    ...overrides,
+  };
+}
+
+describe('SignKeeper REST API end-to-end', () => {
+  let runtime: AppRuntime | null = null;
+  let server: ReturnType<AppRuntime['app']['listen']> | null = null;
+
+  afterEach(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+      server = null;
+    }
+    runtime?.close();
+    runtime = null;
+  });
+
+  async function startServer(configOverrides: Partial<AppConfig> = {}): Promise<string> {
+    runtime = createApp(makeConfig(configOverrides), { dbPath: ':memory:' });
+    server = runtime.app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => server!.once('listening', resolve));
+    const addr = server.address() as AddressInfo;
+    return `http://127.0.0.1:${addr.port}`;
+  }
+
+  it('seeds demo data, executes keep-alive on due signs, and records audit logs', async () => {
+    const baseUrl = await startServer();
+
+    // Seed demo accounts
+    const seedRes = await fetch(`${baseUrl}/api/demo/seed`, { method: 'POST' });
+    expect(seedRes.status).toBe(200);
+    const seedJson = (await seedRes.json()) as { accountsCreated: number; signsSynced: number };
+    expect(seedJson.accountsCreated).toBe(2);
+    expect(seedJson.signsSynced).toBeGreaterThanOrEqual(5);
+
+    // Fetch overview & signs
+    const overview = (await fetch(`${baseUrl}/api/overview`).then((r) => r.json())) as {
+      stats: { totalAccounts: number; dueCount: number };
+      hasDemoAccount: boolean;
+    };
+    expect(overview.stats.totalAccounts).toBe(2);
+    expect(overview.stats.dueCount).toBeGreaterThanOrEqual(2);
+    expect(overview.hasDemoAccount).toBe(true);
+
+    // Test single-sign configuration update & manual keep-alive
+    const signsList = (await fetch(`${baseUrl}/api/signs`).then((r) => r.json())) as {
+      signs: Array<{ id: number; signName: string; auditStatus: string }>;
+    };
+    const approvedSign = signsList.signs.find((s) => s.auditStatus === 'APPROVED');
+    expect(approvedSign).toBeDefined();
+
+    const patchSignRes = await fetch(`${baseUrl}/api/signs/${approvedSign!.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cycleDaysOverride: 120 }),
+    });
+    expect(patchSignRes.status).toBe(200);
+
+    const singleKeepAliveRes = await fetch(`${baseUrl}/api/signs/${approvedSign!.id}/keepalive`, {
+      method: 'POST',
+    });
+    expect(singleKeepAliveRes.status).toBe(200);
+    const singleJson = (await singleKeepAliveRes.json()) as {
+      outcome: { result: { countsAsKeepAlive: boolean } };
+      sign: { effectiveCycleDays: number; healthStatus: string };
+    };
+    expect(singleJson.outcome.result.countsAsKeepAlive).toBe(true);
+    expect(singleJson.sign.effectiveCycleDays).toBe(120);
+    expect(singleJson.sign.healthStatus).toBe('healthy');
+
+    // Run remaining due keep-alives
+    const dueRes = (await fetch(`${baseUrl}/api/keepalive/due`, { method: 'POST' }).then((r) =>
+      r.json()
+    )) as { results: Array<{ result: { countsAsKeepAlive: boolean } }> };
+    expect(dueRes.results.length).toBeGreaterThanOrEqual(1);
+    expect(dueRes.results.every((r) => r.result.countsAsKeepAlive)).toBe(true);
+
+    // Verify due count dropped to 0 and logs recorded
+    const overviewAfter = (await fetch(`${baseUrl}/api/overview`).then((r) => r.json())) as {
+      stats: { dueCount: number };
+    };
+    expect(overviewAfter.stats.dueCount).toBe(0);
+
+    const logs = (await fetch(`${baseUrl}/api/logs`).then((r) => r.json())) as {
+      logs: Array<{ signName: string; countsAsKeepalive: boolean }>;
+    };
+    expect(logs.logs.length).toBeGreaterThanOrEqual(2);
+
+    // Verify Webhook CRUD hides raw secret/URL
+    const whCreate = await fetch(`${baseUrl}/api/webhooks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '运维群',
+        type: 'dingtalk',
+        url: 'https://oapi.dingtalk.com/robot/send?access_token=secret_token_xyz',
+        secret: 'SEC_my_secret',
+      }),
+    });
+    expect(whCreate.status).toBe(201);
+    const whJson = (await whCreate.json()) as { webhook: { id: number; urlMasked: string; hasSecret: boolean } };
+    expect(whJson.webhook.hasSecret).toBe(true);
+    expect(whJson.webhook.urlMasked).not.toContain('secret_token_xyz');
+
+    const whDel = await fetch(`${baseUrl}/api/webhooks/${whJson.webhook.id}`, { method: 'DELETE' });
+    expect(whDel.status).toBe(200);
+
+    // Verify raw secrets are never exposed by /api/accounts
+    const accountsRes = (await fetch(`${baseUrl}/api/accounts`).then((r) => r.json())) as {
+      accounts: Array<Record<string, unknown>>;
+    };
+    for (const acc of accountsRes.accounts) {
+      expect(acc.accessKeySecret).toBeUndefined();
+      expect(acc.hasSecret).toBe(true);
+    }
+  });
+
+  it('enforces ADMIN_PASSWORD when configured', async () => {
+    const baseUrl = await startServer({ adminPassword: 'top-secret-password' });
+
+    // Health endpoint stays accessible
+    const health = await fetch(`${baseUrl}/api/health`);
+    expect(health.status).toBe(200);
+
+    // Protected endpoint rejects unauthenticated request
+    const unauth = await fetch(`${baseUrl}/api/overview`);
+    expect(unauth.status).toBe(401);
+
+    // Wrong password rejected
+    const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'wrong' }),
+    });
+    expect(badLogin.status).toBe(401);
+
+    // Correct password sets cookie and unlocks API
+    const goodLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'top-secret-password' }),
+    });
+    expect(goodLogin.status).toBe(200);
+    const cookie = goodLogin.headers.get('set-cookie')?.split(';')[0] ?? '';
+
+    const authed = await fetch(`${baseUrl}/api/overview`, {
+      headers: { Cookie: cookie },
+    });
+    expect(authed.status).toBe(200);
+  });
+});
