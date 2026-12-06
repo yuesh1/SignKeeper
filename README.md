@@ -61,12 +61,18 @@ docker run -d --name signkeeper \
   ghcr.io/yuesh1/signkeeper:latest
 ```
 
-### Option 2: Docker Compose
+### Option 2: Docker Compose (with Optional Auto-Update CD)
 
 ```bash
 git clone https://github.com/yuesh1/SignKeeper.git
 cd SignKeeper
 docker compose up -d
+```
+
+Want zero-SSH automatic deployment whenever a new image is pushed to GHCR? Start with the built-in **Watchtower** profile (scoped strictly to SignKeeper via labels so your other containers are untouched):
+
+```bash
+docker compose --profile auto-update up -d
 ```
 
 Open `http://<your-server-ip>:3080`. SQLite data and the auto-generated `.master.key` are persisted in `./data`.

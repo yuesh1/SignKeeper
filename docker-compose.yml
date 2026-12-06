@@ -6,6 +6,8 @@ services:
     # build: .
     container_name: signkeeper
     restart: unless-stopped
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     ports:
       - "3080:3080"
     environment:
@@ -21,3 +23,19 @@ services:
       # - ENCRYPTION_KEY=change-me-to-a-long-random-secret
     volumes:
       - ./data:/app/data
+
+  # Optional Watchtower sidecar for zero-SSH automatic CD from GHCR.
+  # Enable with: docker compose --profile auto-update up -d
+  # Scoped strictly via WATCHTOWER_LABEL_ENABLE=true so only SignKeeper is updated.
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: signkeeper-watchtower
+    profiles: ["auto-update"]
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - WATCHTOWER_LABEL_ENABLE=true
+      - WATCHTOWER_CLEANUP=true
+      - WATCHTOWER_POLL_INTERVAL=300
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

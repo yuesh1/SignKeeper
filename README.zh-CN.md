@@ -54,12 +54,18 @@ docker run -d --name signkeeper \
   ghcr.io/yuesh1/signkeeper:latest
 ```
 
-### 方式二：Docker Compose 部署
+### 方式二：Docker Compose 部署（支持免 SSH 自动更新）
 
 ```bash
 git clone https://github.com/yuesh1/SignKeeper.git
 cd SignKeeper
 docker compose up -d
+```
+
+如需在每次新镜像推送至 GHCR 后**免开放 SSH 自动更新服务器容器**，启用内置的 **Watchtower** Profile 即可（已开启 `WATCHTOWER_LABEL_ENABLE=true`，仅更新 SignKeeper，绝不影响宿主机其他容器）：
+
+```bash
+docker compose --profile auto-update up -d
 ```
 
 启动后访问 `http://<你的服务器IP>:3080`。数据与加密主密钥保存在 `./data` 目录。
