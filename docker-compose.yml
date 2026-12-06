@@ -26,14 +26,16 @@ services:
 
   # Optional Watchtower sidecar for zero-SSH automatic CD from GHCR.
   # Enable with: docker compose --profile auto-update up -d
-  # Scoped strictly via WATCHTOWER_LABEL_ENABLE=true so only SignKeeper is updated.
+  # Uses actively maintained nickfedor/watchtower (Docker Engine 29+ / API 1.44 compatible)
+  # and is scoped strictly via WATCHTOWER_LABEL_ENABLE=true so only SignKeeper is updated.
   watchtower:
-    image: containrrr/watchtower:latest
+    image: nickfedor/watchtower:latest
     container_name: signkeeper-watchtower
     profiles: ["auto-update"]
     restart: unless-stopped
     environment:
       - TZ=Asia/Shanghai
+      - DOCKER_API_VERSION=1.44
       - WATCHTOWER_LABEL_ENABLE=true
       - WATCHTOWER_CLEANUP=true
       - WATCHTOWER_POLL_INTERVAL=300
