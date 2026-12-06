@@ -314,9 +314,21 @@
           ? `<span class="mono">${esc(s.effectivePhoneMasked)}</span>`
           : `<span class="badge badge-warn">未配置手机号</span>`;
 
-        const lastMsg = s.lastResultMessage
-          ? `<div class="sub-meta" title="${esc(s.lastResultMessage)}">最近: ${esc(s.lastResultCode || '')}</div>`
-          : '';
+        let latestStatusHtml = '';
+        if (s.lastResultCode === 'CLOUD_ACTIVITY') {
+          latestStatusHtml = `<div style="margin-top:4px;"><span class="badge badge-info" title="${esc(s.lastResultMessage || '')}">云端业务活跃</span></div>`;
+        } else if (s.latestReceipt) {
+          const r = s.latestReceipt;
+          if (r.status === 'delivered') {
+            latestStatusHtml = `<div style="margin-top:4px;"><span class="badge badge-ok" title="送达时间: ${esc(r.receiveDate || r.sentAt)}">回执: 已送达</span></div>`;
+          } else if (r.status === 'failed') {
+            latestStatusHtml = `<div style="margin-top:4px;"><span class="badge badge-danger" title="${esc(r.message)}">回执: 投递失败</span></div>`;
+          } else if (r.status === 'pending') {
+            latestStatusHtml = `<div style="margin-top:4px;"><span class="badge badge-warn" title="${esc(r.message)}">回执: 等待中</span></div>`;
+          }
+        } else if (s.lastResultMessage) {
+          latestStatusHtml = `<div class="sub-meta" title="${esc(s.lastResultMessage)}">最近: ${esc(s.lastResultCode || '')}</div>`;
+        }
 
         return `
           <tr>
@@ -328,7 +340,7 @@
               </div>
               ${s.rejectReason ? `<div class="sub-meta" style="color:var(--danger);">驳回原因: ${esc(s.rejectReason)}</div>` : ''}
             </td>
-            <td>${auditBadge(s.auditStatus)}${lastMsg}</td>
+            <td>${auditBadge(s.auditStatus)}${latestStatusHtml}</td>
             <td>${renderHealthCell(s)}</td>
             <td style="max-width:260px;">${tplHtml}</td>
             <td>${phoneHtml}</td>
@@ -532,8 +544,11 @@
       document.getElementById('set-min-interval').value = ov.settings.rateLimitMinIntervalSec;
       document.getElementById('set-max-hour').value = ov.settings.rateLimitMaxPerHour;
       document.getElementById('set-max-day').value = ov.settings.rateLimitMaxPerDay;
+      document.getElementById('set-alert-cooldown').value = ov.settings.alertCooldownHours;
       document.getElementById('set-scheduler-enabled').checked = ov.settings.schedulerEnabled;
       document.getElementById('set-autosync-enabled').checked = ov.settings.autoSyncEnabled;
+      document.getElementById('set-detect-activity').checked = ov.settings.detectCloudActivity;
+      document.getElementById('set-monthly-digest').checked = ov.settings.monthlyDigestEnabled;
 
       const secGrid = document.getElementById('security-status-grid');
       secGrid.innerHTML = `
@@ -788,6 +803,60 @@
     }
   }
 
+  async function sendHealthDigestNow() {
+    try {
+      const res = await api('/api/digest/send', { method: 'POST' });
+      if (res.sentWebhooks === 0) {
+        toast('未配置已启用的 Webhook 通道，无法推送健康报告', 'info');
+      } else {
+        toast(
+          `健康心跳报告已发送至 ${res.succeededWebhooks}/${res.sentWebhooks} 个 Webhook 通道`,
+          res.succeededWebhooks > 0 ? 'ok' : 'error'
+        );
+      }
+      await refreshAll();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function exportBackup() {
+    try {
+      const data = await api('/api/backup/export');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `signkeeper-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast('脱敏配置备份已下载（不含密钥）', 'ok');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function handleImportBackup(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await api('/api/backup/import', {
+        method: 'POST',
+        body: JSON.stringify(parsed),
+      });
+      toast(
+        `导入完成：全局设置已恢复，匹配更新 ${res.accountsMatched} 个账号、${res.signOverridesApplied} 个签名覆盖项${res.accountsSkipped > 0 ? `（跳过 ${res.accountsSkipped} 个未添加账号）` : ''}`,
+        'ok'
+      );
+      await refreshAll();
+    } catch (err) {
+      toast(`导入失败：${err.message}`, 'error');
+    }
+  }
+
   // ==================== Event Wiring ====================
 
   document.querySelectorAll('.nav-tab').forEach((btn) => {
@@ -820,6 +889,17 @@
   document.getElementById('btn-run-due').addEventListener('click', runDueKeepAlives);
   document.getElementById('btn-refresh-receipts').addEventListener('click', refreshPendingReceipts);
   document.getElementById('btn-refresh-logs').addEventListener('click', refreshAll);
+  document.getElementById('btn-send-digest').addEventListener('click', sendHealthDigestNow);
+  document.getElementById('btn-export-backup').addEventListener('click', exportBackup);
+  document.getElementById('btn-import-backup').addEventListener('click', () => {
+    const input = document.getElementById('input-import-backup');
+    input.value = '';
+    input.click();
+  });
+  document.getElementById('input-import-backup').addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    if (file) void handleImportBackup(file);
+  });
   document.getElementById('btn-add-webhook').addEventListener('click', () => {
     document.getElementById('form-webhook').reset();
     openModal('modal-webhook');
@@ -1007,8 +1087,11 @@
           rateLimitMinIntervalSec: Number(document.getElementById('set-min-interval').value),
           rateLimitMaxPerHour: Number(document.getElementById('set-max-hour').value),
           rateLimitMaxPerDay: Number(document.getElementById('set-max-day').value),
+          alertCooldownHours: Number(document.getElementById('set-alert-cooldown').value),
           schedulerEnabled: document.getElementById('set-scheduler-enabled').checked,
           autoSyncEnabled: document.getElementById('set-autosync-enabled').checked,
+          detectCloudActivity: document.getElementById('set-detect-activity').checked,
+          monthlyDigestEnabled: document.getElementById('set-monthly-digest').checked,
         }),
       });
       toast('全局保活与防流控策略已保存', 'ok');

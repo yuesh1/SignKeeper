@@ -125,6 +125,11 @@ function migrateSchema(db: DatabaseSync): void {
       value TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS alert_cooldowns (
+      alert_key TEXT PRIMARY KEY,
+      last_sent_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_signs_account ON signs(account_id);
     CREATE INDEX IF NOT EXISTS idx_signs_next_keepalive ON signs(next_keepalive_at);
     CREATE INDEX IF NOT EXISTS idx_templates_account ON templates(account_id);

@@ -398,29 +398,34 @@
 
     <section class="section" id="quickstart">
       <h2>1 分钟自托管部署</h2>
-      <p class="section-desc">单容器包含完整 Web 控制台、定时任务与 SQLite 存储，内存占用极低，支持云服务器与家用 NAS。</p>
+      <p class="section-desc">官方提供 GHCR 多架构镜像（amd64 / arm64），单容器包含完整 Web 控制台、定时任务与 SQLite 存储，支持云服务器与 NAS。</p>
+      <div style="margin-bottom:24px; border:1px solid var(--border); border-radius:12px; overflow:hidden; box-shadow:0 8px 24px rgba(15,23,42,0.06);">
+        <img src="screenshots/console-signatures.png" alt="SignKeeper Web Console 签名保活监控界面" style="width:100%; display:block;" />
+      </div>
       <div class="deploy-grid">
         <div>
-          <h3 style="margin-top:0; font-size:15px;">方式一：Docker Compose 启动（推荐）</h3>
+          <h3 style="margin-top:0; font-size:15px;">方式一：Docker 一键启动（推荐 · 免编译）</h3>
           <div class="code-wrap">
             <button class="copy-btn" onclick="copyCode('cmd-docker', this)">复制</button>
-            <pre id="cmd-docker" style="margin:0;">git clone https://github.com/yuesh1/SignKeeper.git
-cd SignKeeper
-docker compose up -d
-
-# 访问 http://你的服务器IP:3080
-# 若想先零凭证体验演示沙盒，可在 docker-compose.yml 设置 DEMO_MODE=true</pre>
+            <pre id="cmd-docker" style="margin:0;">docker run -d --name signkeeper \
+  -p 3080:3080 \
+  -v $(pwd)/data:/app/data \
+  -e TZ=Asia/Shanghai \
+  -e ADMIN_PASSWORD=你的强密码 \
+  --restart unless-stopped \
+  ghcr.io/yuesh1/signkeeper:latest</pre>
           </div>
         </div>
         <div>
-          <h3 style="margin-top:0; font-size:15px;">方式二：Node.js 22 本地运行</h3>
+          <h3 style="margin-top:0; font-size:15px;">方式二：Docker Compose / Node.js 源码运行</h3>
           <div class="code-wrap">
             <button class="copy-btn" onclick="copyCode('cmd-node', this)">复制</button>
             <pre id="cmd-node" style="margin:0;">git clone https://github.com/yuesh1/SignKeeper.git
 cd SignKeeper
-npm install
-npm run build
-DEMO_MODE=true npm start</pre>
+docker compose up -d
+
+# 或本地 Node.js >= 22.5 运行（DEMO_MODE=true 零凭证体验）
+npm install && npm run build && DEMO_MODE=true npm start</pre>
           </div>
         </div>
       </div>
@@ -428,7 +433,7 @@ DEMO_MODE=true npm start</pre>
 
     <section class="section" id="security">
       <h2>阿里云 RAM 最小权限策略</h2>
-      <p class="section-desc">为了账号安全，请务必使用 RAM 子账号 AccessKey，并仅授予以下 3 条短信接口权限：</p>
+      <p class="section-desc">为了账号安全，请务必使用 RAM 子账号 AccessKey，并仅授予以下 5 条短信接口权限（含运营商回执与云端活跃统计）：</p>
       <div class="code-wrap">
         <button class="copy-btn" onclick="copyCode('cmd-ram', this)">复制</button>
         <pre id="cmd-ram" style="margin:0;">{
@@ -440,7 +445,8 @@ DEMO_MODE=true npm start</pre>
         "dysms:QuerySmsSignList",
         "dysms:QuerySmsTemplateList",
         "dysms:SendSms",
-        "dysms:QuerySendDetails"
+        "dysms:QuerySendDetails",
+        "dysms:QuerySendStatistics"
       ],
       "Resource": "*"
     }

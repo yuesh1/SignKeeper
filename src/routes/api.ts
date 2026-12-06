@@ -84,6 +84,9 @@ const updateSettingsSchema = z.object({
   rateLimitMaxPerDay: z.coerce.number().int().min(0).max(500).optional(),
   rateLimitMinIntervalSec: z.coerce.number().int().min(0).max(3600).optional(),
   staggerSpreadDays: z.coerce.number().int().min(0).max(60).optional(),
+  detectCloudActivity: z.boolean().optional(),
+  alertCooldownHours: z.coerce.number().int().min(0).max(168).optional(),
+  monthlyDigestEnabled: z.boolean().optional(),
 });
 
 export interface ApiDependencies {
@@ -466,6 +469,28 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
     const settings = repo.updateSettings(parsed.data);
     res.json({ settings });
+  });
+
+  router.post('/digest/send', async (_req: Request, res: Response) => {
+    const result = await keepAlive.sendHealthDigest('manual');
+    res.json(result);
+  });
+
+  router.get('/backup/export', (_req: Request, res: Response) => {
+    const backup = repo.exportSanitizedBackup();
+    const dateTag = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Disposition', `attachment; filename="signkeeper-backup-${dateTag}.json"`);
+    res.json(backup);
+  });
+
+  router.post('/backup/import', (req: Request, res: Response) => {
+    const body = req.body;
+    if (!body || typeof body !== 'object' || body.schemaVersion !== 1) {
+      res.status(400).json({ error: '备份文件格式不正确（需要 schemaVersion: 1 的 SignKeeper 备份 JSON）' });
+      return;
+    }
+    const result = repo.importSanitizedBackup(body);
+    res.json({ ok: true, ...result });
   });
 
   router.post('/demo/seed', async (_req: Request, res: Response) => {

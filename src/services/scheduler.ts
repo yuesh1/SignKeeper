@@ -15,6 +15,7 @@ export class KeepAliveScheduler {
   private keepAliveTask: ScheduledTask | null = null;
   private syncTask: ScheduledTask | null = null;
   private receiptTask: ScheduledTask | null = null;
+  private digestTask: ScheduledTask | null = null;
   private lastKeepAliveRunAt: string | null = null;
   private lastSyncRunAt: string | null = null;
   private lastRunSummary: string | null = null;
@@ -50,15 +51,32 @@ export class KeepAliveScheduler {
     this.receiptTask = cron.schedule('*/5 * * * *', () => {
       void this.triggerReceiptRefreshCycle();
     });
+
+    // Monthly health heartbeat digest on the 1st of every month at 09:00
+    this.digestTask = cron.schedule('0 9 1 * *', () => {
+      void this.triggerMonthlyDigest();
+    });
   }
 
   stop(): void {
     this.keepAliveTask?.stop();
     this.syncTask?.stop();
     this.receiptTask?.stop();
+    this.digestTask?.stop();
     this.keepAliveTask = null;
     this.syncTask = null;
     this.receiptTask = null;
+    this.digestTask = null;
+  }
+
+  async triggerMonthlyDigest(): Promise<void> {
+    const settings = this.repo.getSettings();
+    if (!settings.monthlyDigestEnabled) return;
+    try {
+      await this.keepAlive.sendHealthDigest('scheduled');
+    } catch {
+      // Non-fatal
+    }
   }
 
   async triggerReceiptRefreshCycle(): Promise<void> {

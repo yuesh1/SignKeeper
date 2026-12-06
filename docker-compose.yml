@@ -1,7 +1,9 @@
 services:
   signkeeper:
-    build: .
-    image: signkeeper:latest
+    # Pull prebuilt multi-arch image (amd64/arm64) directly from GHCR:
+    image: ghcr.io/yuesh1/signkeeper:latest
+    # Or uncomment below to build locally from source:
+    # build: .
     container_name: signkeeper
     restart: unless-stopped
     ports:
@@ -12,9 +14,9 @@ services:
       - TZ=Asia/Shanghai
       - SCHEDULER_CRON=0 * * * *
       - SYNC_CRON=0 3 * * *
-      # 设为 true 可在首次启动时注入演示沙盒账号
+      # Set true to preload simulated Demo Sandbox accounts on first boot
       - DEMO_MODE=false
-      # 强烈建议公网部署时设置控制台访问密码与自定义加密主密钥：
+      # Strongly recommended for public deployments:
       # - ADMIN_PASSWORD=change-me-to-a-strong-password
       # - ENCRYPTION_KEY=change-me-to-a-long-random-secret
     volumes:

@@ -170,4 +170,26 @@ export class DemoSmsProvider implements SmsProvider {
       requestId: `DEMO-RCPT-${request.bizId.slice(-6)}`,
     };
   }
+
+  async querySignRecentActivity(
+    _credentials: ProviderCredentials,
+    signName: string
+  ) {
+    // Simulate active production traffic for one demo sign so users can see automatic activity detection
+    if (signName === '示例科技验证码') {
+      const yesterday = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+      const label = yesterday.toISOString().slice(0, 10);
+      return {
+        ok: true,
+        lastSendAt: yesterday.toISOString(),
+        lastSendDateLabel: label,
+        totalSentCount: 128,
+        message: `[演示模式] 检测到近 90 天云端业务发送 128 条（最近日期 ${label}）`,
+      };
+    }
+    return {
+      ok: true,
+      totalSentCount: 0,
+    };
+  }
 }

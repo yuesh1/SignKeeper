@@ -119,6 +119,49 @@ export interface SafeWebhookDTO extends Omit<WebhookRecord, 'url' | 'secret'> {
   hasSecret: boolean;
 }
 
+export interface LatestReceiptSummary {
+  logId: number;
+  status: KeepAliveLogRecord['receiptStatus'];
+  code: string;
+  message: string;
+  receiveDate: string | null;
+  sentAt: string;
+}
+
+export interface SanitizedBackupDTO {
+  schemaVersion: 1;
+  exportedAt: string;
+  note: string;
+  settings: GlobalSettings;
+  accounts: Array<{
+    name: string;
+    provider: ProviderId;
+    accessKeyId: string;
+    region: string;
+    defaultPhone: string;
+    defaultTemplateCode: string;
+    cycleDays: number;
+    autoDiscover: boolean;
+    enabled: boolean;
+    signOverrides: Array<{
+      signName: string;
+      enabled: boolean;
+      phoneOverride: string | null;
+      templateCodeOverride: string | null;
+      templateParamsOverride: Record<string, string> | null;
+      cycleDaysOverride: number | null;
+    }>;
+  }>;
+  webhooks: Array<{
+    name: string;
+    type: WebhookType;
+    enabled: boolean;
+    notifyOnSuccess: boolean;
+    notifyOnFailure: boolean;
+    notifyOnWarning: boolean;
+  }>;
+}
+
 export interface GlobalSettings {
   defaultCycleDays: number;
   warningThresholdDays: number;
@@ -129,6 +172,9 @@ export interface GlobalSettings {
   rateLimitMaxPerDay: number;
   rateLimitMinIntervalSec: number;
   staggerSpreadDays: number;
+  detectCloudActivity: boolean;
+  alertCooldownHours: number;
+  monthlyDigestEnabled: boolean;
 }
 
 const DEFAULT_SETTINGS: GlobalSettings = {
@@ -141,6 +187,9 @@ const DEFAULT_SETTINGS: GlobalSettings = {
   rateLimitMaxPerDay: 8,
   rateLimitMinIntervalSec: 65,
   staggerSpreadDays: 14,
+  detectCloudActivity: true,
+  alertCooldownHours: 24,
+  monthlyDigestEnabled: true,
 };
 
 export function addDaysIso(baseDate: Date, days: number): string {
@@ -962,6 +1011,9 @@ export class SignKeeperRepository {
         DEFAULT_SETTINGS.rateLimitMinIntervalSec
       ),
       staggerSpreadDays: parseIntOr(map.get('staggerSpreadDays'), DEFAULT_SETTINGS.staggerSpreadDays),
+      detectCloudActivity: parseBoolOr(map.get('detectCloudActivity'), DEFAULT_SETTINGS.detectCloudActivity),
+      alertCooldownHours: parseIntOr(map.get('alertCooldownHours'), DEFAULT_SETTINGS.alertCooldownHours),
+      monthlyDigestEnabled: parseBoolOr(map.get('monthlyDigestEnabled'), DEFAULT_SETTINGS.monthlyDigestEnabled),
     };
   }
 
@@ -975,6 +1027,175 @@ export class SignKeeperRepository {
       }
     }
     return this.getSettings();
+  }
+
+  // ==================== Latest Receipt Lookup ====================
+
+  getLatestReceiptsBySignIds(): Map<number, LatestReceiptSummary> {
+    const rows = this.db
+      .prepare(`
+        SELECT l.id, l.sign_id, l.receipt_status, l.receipt_code, l.receipt_message,
+               l.receipt_receive_date, l.created_at
+        FROM keepalive_logs l
+        INNER JOIN (
+          SELECT sign_id, MAX(id) AS max_id
+          FROM keepalive_logs
+          WHERE sign_id IS NOT NULL AND receipt_status != ''
+          GROUP BY sign_id
+        ) latest ON latest.max_id = l.id
+      `)
+      .all() as Array<Record<string, unknown>>;
+
+    const map = new Map<number, LatestReceiptSummary>();
+    for (const row of rows) {
+      map.set(Number(row.sign_id), {
+        logId: Number(row.id),
+        status: String(row.receipt_status || '') as KeepAliveLogRecord['receiptStatus'],
+        code: String(row.receipt_code || ''),
+        message: String(row.receipt_message || ''),
+        receiveDate: row.receipt_receive_date ? String(row.receipt_receive_date) : null,
+        sentAt: String(row.created_at),
+      });
+    }
+    return map;
+  }
+
+  // ==================== Alert Cooldown Deduplication ====================
+
+  shouldSendAlert(alertKey: string, cooldownHours: number, now: Date = new Date()): boolean {
+    if (cooldownHours <= 0) return true;
+    const row = this.db
+      .prepare('SELECT last_sent_at FROM alert_cooldowns WHERE alert_key = ?')
+      .get(alertKey) as { last_sent_at: string } | undefined;
+    if (!row) return true;
+
+    const lastMs = new Date(row.last_sent_at).getTime();
+    if (!Number.isFinite(lastMs)) return true;
+    return now.getTime() - lastMs >= cooldownHours * 60 * 60 * 1000;
+  }
+
+  markAlertSent(alertKey: string, now: Date = new Date()): void {
+    this.db
+      .prepare(
+        'INSERT INTO alert_cooldowns(alert_key, last_sent_at) VALUES (?, ?) ON CONFLICT(alert_key) DO UPDATE SET last_sent_at = excluded.last_sent_at'
+      )
+      .run(alertKey, now.toISOString());
+  }
+
+  // ==================== Sanitized Config Backup Export / Import ====================
+
+  exportSanitizedBackup(): SanitizedBackupDTO {
+    const accounts = this.listAccounts();
+    const allSigns = this.listSigns();
+    const webhooks = this.listWebhooks(false) as SafeWebhookDTO[];
+
+    return {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      note: '脱敏配置文件：不包含 AccessKeySecret 与 Webhook 密钥/Token；迁移至新实例后请在控制台补填对应密钥。',
+      settings: this.getSettings(),
+      accounts: accounts.map((acc) => ({
+        name: acc.name,
+        provider: acc.provider,
+        accessKeyId: acc.accessKeyId,
+        region: acc.region,
+        defaultPhone: acc.defaultPhone,
+        defaultTemplateCode: acc.defaultTemplateCode,
+        cycleDays: acc.cycleDays,
+        autoDiscover: acc.autoDiscover,
+        enabled: acc.enabled,
+        signOverrides: allSigns
+          .filter((s) => s.accountId === acc.id)
+          .filter(
+            (s) =>
+              !s.enabled ||
+              s.phoneOverride ||
+              s.templateCodeOverride ||
+              s.templateParamsOverride ||
+              s.cycleDaysOverride !== null
+          )
+          .map((s) => ({
+            signName: s.signName,
+            enabled: s.enabled,
+            phoneOverride: s.phoneOverride,
+            templateCodeOverride: s.templateCodeOverride,
+            templateParamsOverride: s.templateParamsOverride,
+            cycleDaysOverride: s.cycleDaysOverride,
+          })),
+      })),
+      webhooks: webhooks.map((w) => ({
+        name: w.name,
+        type: w.type,
+        enabled: w.enabled,
+        notifyOnSuccess: w.notifyOnSuccess,
+        notifyOnFailure: w.notifyOnFailure,
+        notifyOnWarning: w.notifyOnWarning,
+      })),
+    };
+  }
+
+  importSanitizedBackup(backup: Partial<SanitizedBackupDTO>): {
+    settingsUpdated: boolean;
+    accountsMatched: number;
+    accountsSkipped: number;
+    signOverridesApplied: number;
+  } {
+    let settingsUpdated = false;
+    if (backup.settings && typeof backup.settings === 'object') {
+      this.updateSettings(backup.settings);
+      settingsUpdated = true;
+    }
+
+    let accountsMatched = 0;
+    let accountsSkipped = 0;
+    let signOverridesApplied = 0;
+
+    if (Array.isArray(backup.accounts)) {
+      const existingAccounts = this.listAccounts();
+      for (const item of backup.accounts) {
+        const match = existingAccounts.find(
+          (a) => a.provider === item.provider && a.accessKeyId === item.accessKeyId
+        );
+        if (!match) {
+          accountsSkipped += 1;
+          continue;
+        }
+        this.updateAccount(match.id, {
+          name: item.name,
+          region: item.region,
+          defaultPhone: item.defaultPhone,
+          defaultTemplateCode: item.defaultTemplateCode,
+          cycleDays: item.cycleDays,
+          autoDiscover: item.autoDiscover,
+          enabled: item.enabled,
+        });
+        accountsMatched += 1;
+
+        if (Array.isArray(item.signOverrides) && item.signOverrides.length > 0) {
+          const accountSigns = this.listSigns(match.id);
+          for (const ov of item.signOverrides) {
+            const sign = accountSigns.find((s) => s.signName === ov.signName);
+            if (sign) {
+              this.updateSignConfig(sign.id, {
+                enabled: ov.enabled,
+                phoneOverride: ov.phoneOverride ?? null,
+                templateCodeOverride: ov.templateCodeOverride ?? null,
+                templateParamsOverride: ov.templateParamsOverride ?? null,
+                cycleDaysOverride: ov.cycleDaysOverride ?? null,
+              });
+              signOverridesApplied += 1;
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      settingsUpdated,
+      accountsMatched,
+      accountsSkipped,
+      signOverridesApplied,
+    };
   }
 }
 

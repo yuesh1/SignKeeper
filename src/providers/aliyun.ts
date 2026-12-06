@@ -11,6 +11,7 @@ import type {
   RemoteTemplate,
   SendSmsRequest,
   SendSmsResult,
+  SignActivityResult,
   SmsProvider,
 } from './types.js';
 
@@ -482,6 +483,121 @@ export class AliyunSmsProvider implements SmsProvider {
       };
     }
   }
+
+  /**
+   * Queries Aliyun QuerySendStatistics over the recent lookback window (default 90 days)
+   * for a specific SignName so actively-used business signs automatically refresh their
+   * activity timestamp without wasting unnecessary keep-alive SMS.
+   */
+  async querySignRecentActivity(
+    credentials: ProviderCredentials,
+    signName: string,
+    lookbackDays = 90
+  ): Promise<SignActivityResult> {
+    try {
+      const now = new Date();
+      const safeDays = Math.min(Math.max(1, lookbackDays), 180);
+      const start = new Date(now.getTime() - safeDays * 24 * 60 * 60 * 1000);
+      const startDate = formatCstYmd(start);
+      const endDate = formatCstYmd(now);
+
+      let pageIndex = 1;
+      let totalSize = Number.POSITIVE_INFINITY;
+      let fetched = 0;
+      let latestYmd = '';
+      let totalSentCount = 0;
+
+      while (fetched < totalSize && pageIndex <= 4) {
+        const res = await this.callApi<QuerySendStatisticsResponse>(credentials, 'QuerySendStatistics', {
+          IsGlobe: 1,
+          StartDate: startDate,
+          EndDate: endDate,
+          PageIndex: pageIndex,
+          PageSize: MAX_PAGE_SIZE,
+          SignName: signName.trim(),
+        });
+
+        if (res.Code !== 'OK') {
+          const denied = res.Code === 'Forbidden' || (res.Code ?? '').includes('Unauthorized');
+          return {
+            ok: false,
+            totalSentCount: 0,
+            permissionDenied: denied,
+            message: formatAliyunError(res.Code, res.Message),
+          };
+        }
+
+        const list = res.Data?.TargetList ?? [];
+        totalSize = res.Data?.TotalSize ?? list.length;
+        fetched += list.length;
+
+        for (const item of list) {
+          const dayCount =
+            Number(item.TotalCount || 0) +
+            Number(item.RespondedSuccessCount || 0) +
+            Number(item.RespondedFailCount || 0) +
+            Number(item.NoRespondedCount || 0);
+          if (dayCount > 0 && item.SendDate && /^\d{8}$/.test(item.SendDate)) {
+            totalSentCount += Number(item.TotalCount || 0) || dayCount;
+            if (item.SendDate > latestYmd) {
+              latestYmd = item.SendDate;
+            }
+          }
+        }
+
+        if (list.length < MAX_PAGE_SIZE) {
+          break;
+        }
+        pageIndex += 1;
+      }
+
+      if (!latestYmd) {
+        return { ok: true, totalSentCount: 0 };
+      }
+
+      const yyyy = latestYmd.slice(0, 4);
+      const mm = latestYmd.slice(4, 6);
+      const dd = latestYmd.slice(6, 8);
+      // 12:00:00 CST = 04:00:00 UTC
+      const lastSendAt = `${yyyy}-${mm}-${dd}T04:00:00.000Z`;
+      const label = `${yyyy}-${mm}-${dd}`;
+
+      return {
+        ok: true,
+        lastSendAt,
+        lastSendDateLabel: label,
+        totalSentCount,
+        message: `检测到近 ${safeDays} 天云端已有业务发送 ${totalSentCount} 条（最近日期 ${label}），已自动刷新活跃度`,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        totalSentCount: 0,
+        message: error instanceof Error ? error.message : '查询发送统计异常',
+      };
+    }
+  }
+}
+
+function formatCstYmd(date: Date): string {
+  const cst = new Date(date.getTime() + 8 * 60 * 60 * 1000);
+  const y = cst.getUTCFullYear();
+  const m = String(cst.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(cst.getUTCDate()).padStart(2, '0');
+  return `${y}${m}${d}`;
+}
+
+interface QuerySendStatisticsResponse extends AliyunBaseResponse {
+  Data?: {
+    TotalSize?: number;
+    TargetList?: Array<{
+      SendDate?: string;
+      TotalCount?: number;
+      RespondedSuccessCount?: number;
+      RespondedFailCount?: number;
+      NoRespondedCount?: number;
+    }>;
+  };
 }
 
 interface QuerySendDetailsResponse extends AliyunBaseResponse {

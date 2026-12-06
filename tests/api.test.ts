@@ -157,6 +157,52 @@ describe('SignKeeper REST API end-to-end', () => {
     expect(batchReceiptRes.summary.total).toBeGreaterThanOrEqual(1);
     expect(batchReceiptRes.summary.delivered).toBe(batchReceiptRes.summary.total);
 
+    // Verify latestReceipt is surfaced directly on /api/signs
+    const signsAfter = (await fetch(`${baseUrl}/api/signs`).then((r) => r.json())) as {
+      signs: Array<{ latestReceipt: { status: string } | null }>;
+    };
+    expect(signsAfter.signs.some((s) => s.latestReceipt?.status === 'delivered')).toBe(true);
+
+    // Verify Health Digest endpoint
+    const digestRes = await fetch(`${baseUrl}/api/digest/send`, { method: 'POST' });
+    expect(digestRes.status).toBe(200);
+    const digestJson = (await digestRes.json()) as { summary: string; sentWebhooks: number };
+    expect(digestJson.summary).toContain('SignKeeper');
+
+    // Verify Sanitized Backup Export & Import (no raw secrets leaked)
+    const backup = (await fetch(`${baseUrl}/api/backup/export`).then((r) => r.json())) as {
+      schemaVersion: number;
+      settings: Record<string, unknown>;
+      accounts: Array<Record<string, unknown>>;
+    };
+    expect(backup.schemaVersion).toBe(1);
+    expect(backup.accounts.length).toBe(2);
+    expect(JSON.stringify(backup)).not.toContain('demo-secret-main-01');
+
+    // Mutate settings & restore via backup import
+    backup.settings.alertCooldownHours = 12;
+    const importRes = await fetch(`${baseUrl}/api/backup/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(backup),
+    });
+    expect(importRes.status).toBe(200);
+    const importJson = (await importRes.json()) as {
+      ok: boolean;
+      settingsUpdated: boolean;
+      accountsMatched: number;
+      signOverridesApplied: number;
+    };
+    expect(importJson.ok).toBe(true);
+    expect(importJson.settingsUpdated).toBe(true);
+    expect(importJson.accountsMatched).toBe(2);
+    expect(importJson.signOverridesApplied).toBeGreaterThanOrEqual(1);
+
+    const settingsAfterImport = (await fetch(`${baseUrl}/api/settings`).then((r) => r.json())) as {
+      settings: { alertCooldownHours: number };
+    };
+    expect(settingsAfterImport.settings.alertCooldownHours).toBe(12);
+
     // Verify Webhook CRUD hides raw secret/URL
     const whCreate = await fetch(`${baseUrl}/api/webhooks`, {
       method: 'POST',

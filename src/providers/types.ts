@@ -75,6 +75,18 @@ export interface DeliveryReceiptResult {
   requestId?: string;
 }
 
+export interface SignActivityResult {
+  ok: boolean;
+  /** Most recent date (ISO timestamp) with non-zero SMS activity on cloud platform */
+  lastSendAt?: string;
+  /** Date label yyyy-MM-dd */
+  lastSendDateLabel?: string;
+  /** Total SMS sent during lookback window */
+  totalSentCount: number;
+  permissionDenied?: boolean;
+  message?: string;
+}
+
 export interface ConnectionTestResult {
   ok: boolean;
   message: string;
@@ -110,4 +122,9 @@ export interface SmsProvider {
     credentials: ProviderCredentials,
     request: QueryReceiptRequest
   ): Promise<DeliveryReceiptResult>;
+  querySignRecentActivity?(
+    credentials: ProviderCredentials,
+    signName: string,
+    lookbackDays?: number
+  ): Promise<SignActivityResult>;
 }

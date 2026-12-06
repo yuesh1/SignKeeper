@@ -1,6 +1,7 @@
 import {
   addDaysIso,
   type KeepAliveLogRecord,
+  type LatestReceiptSummary,
   type SignKeeperRepository,
   type SignRecord,
   type TemplateRecord,
@@ -27,7 +28,7 @@ export interface EnrichedSignDTO extends SignRecord {
     templateName: string;
     templateContent: string;
     variables: string[];
-    source: 'sign_override' | 'associated' | 'account_default' | 'auto_first';
+    source: 'sign_override' | 'associated' | 'account_default' | 'scene_match' | 'auto_first';
   } | null;
   previewParams: Record<string, string>;
   previewText: string | null;
@@ -38,6 +39,7 @@ export interface EnrichedSignDTO extends SignRecord {
   freezeDeadlineAt: string | null;
   readyForKeepAlive: boolean;
   readinessIssue: string | null;
+  latestReceipt: LatestReceiptSummary | null;
 }
 
 export interface SyncAccountResult {
@@ -50,6 +52,7 @@ export interface SyncAccountResult {
   signsUpdated: number;
   signsRemoved: number;
   templatesTotal: number;
+  activityRefreshed: number;
 }
 
 export interface KeepAliveExecutionResult {
@@ -86,6 +89,7 @@ export class KeepAliveService {
     accountTemplates: TemplateRecord[]
   ): EnrichedSignDTO['resolvedTemplate'] {
     const approved = accountTemplates.filter((t) => t.auditStatus === 'APPROVED');
+    const isVerificationSign = (sign.businessType || '').includes('验证码');
 
     if (sign.templateCodeOverride) {
       const match = accountTemplates.find((t) => t.templateCode === sign.templateCodeOverride);
@@ -98,8 +102,13 @@ export class KeepAliveService {
       };
     }
 
-    // Prefer an approved template explicitly associated with this signature
-    const associated = approved.find((t) => t.associatedSignName === sign.signName);
+    // Prefer an approved template explicitly associated with this signature (and matching scene type if multiple)
+    const associatedList = approved.filter((t) => t.associatedSignName === sign.signName);
+    const associated =
+      associatedList.find((t) =>
+        isVerificationSign ? t.templateType.includes('验证码') : t.templateType.includes('通知')
+      ) ?? associatedList[0];
+
     if (associated) {
       return {
         templateCode: associated.templateCode,
@@ -122,7 +131,22 @@ export class KeepAliveService {
       };
     }
 
-    // Fall back to first approved verification/notification template, then any approved template
+    // Match sign scene type (验证码类型 -> 验证码短信, 通用类型 -> 通知短信) to prevent SMS_SIGNATURE_SCENE_ILLEGAL
+    const sceneMatch = isVerificationSign
+      ? approved.find((t) => t.templateType.includes('验证码'))
+      : approved.find((t) => t.templateType.includes('通知'));
+
+    if (sceneMatch) {
+      return {
+        templateCode: sceneMatch.templateCode,
+        templateName: sceneMatch.templateName,
+        templateContent: sceneMatch.templateContent,
+        variables: sceneMatch.variables,
+        source: 'scene_match',
+      };
+    }
+
+    // Final fallback: any verification/notification template, then first approved template
     const preferred =
       approved.find((t) => t.templateType.includes('验证码') || t.templateType.includes('通知')) ??
       approved[0];
@@ -140,7 +164,12 @@ export class KeepAliveService {
     return null;
   }
 
-  enrichSign(sign: SignRecord, accountTemplates: TemplateRecord[], now: Date = new Date()): EnrichedSignDTO {
+  enrichSign(
+    sign: SignRecord,
+    accountTemplates: TemplateRecord[],
+    now: Date = new Date(),
+    latestReceipt: LatestReceiptSummary | null = null
+  ): EnrichedSignDTO {
     const settings = this.repo.getSettings();
     const freezeWindowDays = settings.freezeWindowDays || 180;
     const warningThresholdDays = settings.warningThresholdDays || 15;
@@ -221,12 +250,14 @@ export class KeepAliveService {
       freezeDeadlineAt,
       readyForKeepAlive: readinessIssue === null,
       readinessIssue,
+      latestReceipt,
     };
   }
 
   listEnrichedSigns(accountId?: number, now: Date = new Date()): EnrichedSignDTO[] {
     const signs = this.repo.listSigns(accountId);
     const templates = this.repo.listTemplates(accountId);
+    const latestReceipts = this.repo.getLatestReceiptsBySignIds();
     const templatesByAccount = new Map<number, TemplateRecord[]>();
     for (const tpl of templates) {
       const list = templatesByAccount.get(tpl.accountId) ?? [];
@@ -234,7 +265,9 @@ export class KeepAliveService {
       templatesByAccount.set(tpl.accountId, list);
     }
 
-    return signs.map((sign) => this.enrichSign(sign, templatesByAccount.get(sign.accountId) ?? [], now));
+    return signs.map((sign) =>
+      this.enrichSign(sign, templatesByAccount.get(sign.accountId) ?? [], now, latestReceipts.get(sign.id) ?? null)
+    );
   }
 
   async syncAccount(accountId: number): Promise<SyncAccountResult> {
@@ -257,6 +290,7 @@ export class KeepAliveService {
         signsUpdated: 0,
         signsRemoved: 0,
         templatesTotal: 0,
+        activityRefreshed: 0,
       };
     }
 
@@ -274,7 +308,48 @@ export class KeepAliveService {
 
       const signDiff = this.repo.upsertSyncedSigns(account.id, remoteSigns, account.autoDiscover);
       const templatesTotal = this.repo.upsertSyncedTemplates(account.id, remoteTemplates);
-      const msg = `同步成功：共 ${remoteSigns.length} 个签名（新增 ${signDiff.added}），${templatesTotal} 个模板`;
+
+      // Optionally detect recent real business SMS activity via QuerySendStatistics
+      let activityRefreshed = 0;
+      const settings = this.repo.getSettings();
+      if (settings.detectCloudActivity && provider.querySignRecentActivity) {
+        const syncedSigns = this.repo.listSigns(account.id).filter((s) => s.auditStatus === 'APPROVED');
+        for (const sign of syncedSigns) {
+          const activity = await provider.querySignRecentActivity(credentials, sign.signName, 90);
+          if (activity.permissionDenied) {
+            // Gracefully skip remaining signs if RAM lacks dysms:QuerySendStatistics
+            break;
+          }
+          if (activity.ok && activity.lastSendAt) {
+            const detectedMs = new Date(activity.lastSendAt).getTime();
+            const existingMs = sign.lastKeepaliveAt ? new Date(sign.lastKeepaliveAt).getTime() : 0;
+            if (Number.isFinite(detectedMs) && detectedMs > existingMs) {
+              const effectiveCycle = sign.cycleDaysOverride ?? sign.accountCycleDays ?? settings.defaultCycleDays;
+              const staggered = computeStaggeredNextKeepAliveAt(
+                new Date(activity.lastSendAt),
+                effectiveCycle,
+                settings.staggerSpreadDays,
+                account.id,
+                sign.signName
+              );
+              this.repo.recordSignKeepAliveOutcome(sign.id, {
+                countsAsKeepAlive: true,
+                code: 'CLOUD_ACTIVITY',
+                message:
+                  activity.message ||
+                  `检测到云端已有业务发送记录（最近 ${activity.lastSendDateLabel || activity.lastSendAt.slice(0, 10)}），自动免发保活`,
+                cycleDays: effectiveCycle,
+                nextKeepAliveAt: staggered.nextKeepAliveAt,
+                now: new Date(activity.lastSendAt),
+              });
+              activityRefreshed += 1;
+            }
+          }
+        }
+      }
+
+      const activityNote = activityRefreshed > 0 ? `，自动识别 ${activityRefreshed} 个活跃业务签名` : '';
+      const msg = `同步成功：共 ${remoteSigns.length} 个签名（新增 ${signDiff.added}），${templatesTotal} 个模板${activityNote}`;
       this.repo.updateAccountSyncStatus(account.id, 'ok', msg);
 
       return {
@@ -287,6 +362,7 @@ export class KeepAliveService {
         signsUpdated: signDiff.updated,
         signsRemoved: signDiff.removed,
         templatesTotal,
+        activityRefreshed,
       };
     } catch (error) {
       const msg = error instanceof Error ? error.message : '同步失败';
@@ -301,6 +377,7 @@ export class KeepAliveService {
         signsUpdated: 0,
         signsRemoved: 0,
         templatesTotal: 0,
+        activityRefreshed: 0,
       };
     }
   }
@@ -415,31 +492,42 @@ export class KeepAliveService {
       this.scheduleAutoReceiptCheck(logId);
     }
 
-    // Fire webhook notification asynchronously (never fail the SMS action on webhook error)
-    await this.notifier
-      .dispatch({
-        event: result.countsAsKeepAlive ? 'success' : 'failure',
-        title: result.countsAsKeepAlive
-          ? `签名保活提交成功：【${sign.signName}】`
-          : `签名保活失败：【${sign.signName}】`,
-        summary: result.message,
-        details: [
-          { label: '云账号', value: `${account.name} (${account.provider})` },
-          { label: '短信签名', value: `【${sign.signName}】` },
-          { label: '使用模板', value: templateCode || '无' },
-          { label: '接收号码', value: enriched.effectivePhoneMasked || '未配置' },
-          { label: '触发方式', value: triggerType === 'scheduled' ? '定时任务' : triggerType === 'batch' ? '批量保活' : '手动触发' },
-          { label: '响应码', value: result.code },
-          ...(result.countsAsKeepAlive
-            ? [{ label: '下次保活', value: staggered.nextKeepAliveAt.slice(0, 10) }]
-            : []),
-          ...(result.requestId ? [{ label: 'RequestId', value: result.requestId }] : []),
-        ],
-        timestamp: now.toISOString(),
-      })
-      .catch(() => {
-        // Webhook failure is recorded inside WebhookNotifier
-      });
+    // Fire webhook notification asynchronously with cooldown deduplication on repeated failures
+    const alertKey = `fail:${sign.id}:${result.code}`;
+    const shouldNotify =
+      result.countsAsKeepAlive ||
+      triggerType === 'manual' ||
+      this.repo.shouldSendAlert(alertKey, settings.alertCooldownHours, now);
+
+    if (shouldNotify) {
+      if (!result.countsAsKeepAlive) {
+        this.repo.markAlertSent(alertKey, now);
+      }
+      await this.notifier
+        .dispatch({
+          event: result.countsAsKeepAlive ? 'success' : 'failure',
+          title: result.countsAsKeepAlive
+            ? `签名保活提交成功：【${sign.signName}】`
+            : `签名保活失败：【${sign.signName}】`,
+          summary: result.message,
+          details: [
+            { label: '云账号', value: `${account.name} (${account.provider})` },
+            { label: '短信签名', value: `【${sign.signName}】` },
+            { label: '使用模板', value: templateCode || '无' },
+            { label: '接收号码', value: enriched.effectivePhoneMasked || '未配置' },
+            { label: '触发方式', value: triggerType === 'scheduled' ? '定时任务' : triggerType === 'batch' ? '批量保活' : '手动触发' },
+            { label: '响应码', value: result.code },
+            ...(result.countsAsKeepAlive
+              ? [{ label: '下次保活', value: staggered.nextKeepAliveAt.slice(0, 10) }]
+              : []),
+            ...(result.requestId ? [{ label: 'RequestId', value: result.requestId }] : []),
+          ],
+          timestamp: now.toISOString(),
+        })
+        .catch(() => {
+          // Webhook failure is recorded inside WebhookNotifier
+        });
+    }
 
     return {
       signId: sign.id,
@@ -617,6 +705,59 @@ export class KeepAliveService {
       timestamp: now.toISOString(),
     });
     return warningSigns.length;
+  }
+
+  /**
+   * Sends a heartbeat health digest to all enabled webhooks summarizing
+   * monitored accounts, healthy/warning/due signatures, and nearest freeze deadline.
+   */
+  async sendHealthDigest(
+    trigger: 'scheduled' | 'manual' = 'scheduled',
+    now: Date = new Date()
+  ): Promise<{
+    sentWebhooks: number;
+    succeededWebhooks: number;
+    summary: string;
+  }> {
+    const accounts = this.repo.listAccounts();
+    const signs = this.listEnrichedSigns(undefined, now);
+    const monitored = signs.filter((s) => s.auditStatus === 'APPROVED' && s.enabled && s.accountEnabled);
+    const healthy = monitored.filter((s) => s.healthStatus === 'healthy');
+    const warning = monitored.filter((s) => s.healthStatus === 'warning');
+    const due = monitored.filter((s) => s.healthStatus === 'due' || s.healthStatus === 'never_sent');
+
+    const withDeadline = monitored
+      .filter((s) => s.daysUntilFreeze !== null)
+      .sort((a, b) => (a.daysUntilFreeze ?? 999) - (b.daysUntilFreeze ?? 999));
+    const nearest = withDeadline[0];
+
+    const summary =
+      `SignKeeper 运行正常（${trigger === 'scheduled' ? '月度例行健康心跳' : '手动触发报告'}）：` +
+      `共纳管 ${accounts.length} 个云账号、${monitored.length} 个签名` +
+      `（健康 ${healthy.length} / 即将到期 ${warning.length} / 待处理 ${due.length}）。`;
+
+    const results = await this.notifier.dispatch({
+      event: due.length > 0 ? 'warning' : 'test',
+      title: 'SignKeeper 短信签名健康心跳报告',
+      summary,
+      details: [
+        { label: '已接入云账号', value: `${accounts.length} 个（启用 ${accounts.filter((a) => a.enabled).length} 个）` },
+        { label: '监控中签名', value: `${monitored.length} 个（健康 ${healthy.length} · 临期 ${warning.length} · 待处理 ${due.length}）` },
+        {
+          label: '最近冻结预警',
+          value: nearest
+            ? `【${nearest.signName}】（${nearest.accountName}）距 180 天冻结剩 ${nearest.daysUntilFreeze} 天`
+            : '暂无活跃基线记录',
+        },
+      ],
+      timestamp: now.toISOString(),
+    });
+
+    return {
+      sentWebhooks: results.length,
+      succeededWebhooks: results.filter((r) => r.ok).length,
+      summary,
+    };
   }
 
   /**

@@ -205,6 +205,7 @@
           <p class="page-subtitle">配置钉钉、飞书、企业微信或自定义 Webhook 通知，并调整默认保活周期与定时任务策略。</p>
         </div>
         <div class="header-actions">
+          <button class="btn btn-soft" id="btn-send-digest">立即发送健康报告</button>
           <button class="btn btn-primary" id="btn-add-webhook">+ 添加 Webhook</button>
         </div>
       </div>
@@ -269,6 +270,11 @@
                 <span class="form-hint">阿里云默认限制 10 条/天，超出配额自动顺延至次日补发，优先保活最临期签名。</span>
               </div>
               <div class="form-field">
+                <label for="set-alert-cooldown">失败告警去重冷却（小时）</label>
+                <input type="number" class="input" id="set-alert-cooldown" min="0" max="168" value="24" />
+                <span class="form-hint">同一签名同类失败在冷却期内仅推送一次 Webhook 告警，避免定时重试刷屏（0 表示不限）。</span>
+              </div>
+              <div class="form-field">
                 <label class="checkbox-row">
                   <input type="checkbox" id="set-scheduler-enabled" checked />
                   <span>开启内置定时自动保活（按 SCHEDULER_CRON 自动执行到期签名）</span>
@@ -280,11 +286,39 @@
                   <span>开启每日自动同步云端签名与模板（自动纳管新过审签名）</span>
                 </label>
               </div>
+              <div class="form-field">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="set-detect-activity" checked />
+                  <span>开启云端业务活跃检测（同步时查 QuerySendStatistics，活跃签名自动免发保活）</span>
+                </label>
+              </div>
+              <div class="form-field">
+                <label class="checkbox-row">
+                  <input type="checkbox" id="set-monthly-digest" checked />
+                  <span>开启月度健康心跳报告（每月 1 日 09:00 推送汇总至 Webhook，确认服务在线）</span>
+                </label>
+              </div>
             </div>
             <div style="margin-top:16px; display:flex; justify-content:flex-end;">
               <button type="submit" class="btn btn-primary" id="btn-save-settings">保存全局设置</button>
             </div>
           </form>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <h2 class="panel-title">配置备份与迁移（脱敏 JSON）</h2>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-sm btn-soft" id="btn-export-backup">导出配置备份</button>
+            <button type="button" class="btn btn-sm" id="btn-import-backup">导入配置备份</button>
+            <input type="file" id="input-import-backup" accept="application/json,.json" class="hidden" />
+          </div>
+        </div>
+        <div class="panel-body">
+          <p style="margin:0; font-size:13px; color:var(--ink-secondary);">
+            导出的备份包含全局保活/防流控策略、账号基础参数与每个签名的独立覆盖配置（手机号/模板/变量/周期），<strong>不包含任何 AccessKeySecret 或 Webhook 密钥</strong>，可安全用于迁移或版本备份。导入时会自动恢复全局设置，并按云厂商 + AccessKey ID 匹配更新现有账号及签名覆盖项。
+          </p>
         </div>
       </div>
 
@@ -312,19 +346,22 @@
 
       <div class="guide-grid">
         <div class="panel">
-          <div class="panel-head"><h2 class="panel-title">Docker Compose 一键自托管部署</h2></div>
+          <div class="panel-head"><h2 class="panel-title">Docker 一键自托管部署（支持多架构镜像）</h2></div>
           <div class="panel-body">
-            <p style="margin-top:0; color:var(--ink-secondary);">无需外部数据库，一条命令即可在任意 Linux/NAS/云服务器运行，数据自动持久化至本地卷。</p>
+            <p style="margin-top:0; color:var(--ink-secondary);">无需本地编译，直接拉取 GHCR 官方多架构镜像（amd64 / arm64），或使用 Docker Compose 部署：</p>
             <div style="position:relative;">
-              <pre class="code-block" id="code-docker">git clone https://github.com/yuesh1/SignKeeper.git
-cd SignKeeper
-docker compose up -d</pre>
+              <pre class="code-block" id="code-docker">docker run -d --name signkeeper \
+  -p 3080:3080 \
+  -v $(pwd)/data:/app/data \
+  -e TZ=Asia/Shanghai \
+  --restart unless-stopped \
+  ghcr.io/yuesh1/signkeeper:latest</pre>
               <button class="copy-btn" data-copy="code-docker">复制</button>
             </div>
             <ul class="guide-list">
-              <li>默认端口 <code class="mono">3080</code>，可通过 <code class="mono">ADMIN_PASSWORD</code> 开启控制台登录保护。</li>
+              <li>默认端口 <code class="mono">3080</code>，公网部署强烈建议通过 <code class="mono">-e ADMIN_PASSWORD=强密码</code> 开启登录保护。</li>
               <li>所有 AccessKeySecret 均通过 <code class="mono">AES-256-GCM</code> 加密落盘，前端永不明文回显。</li>
-              <li>支持 <code class="mono">DEMO_MODE=true</code> 零凭证体验完整交互流程。</li>
+              <li>支持 <code class="mono">-e DEMO_MODE=true</code> 零凭证体验完整交互流程。</li>
             </ul>
           </div>
         </div>
@@ -332,7 +369,7 @@ docker compose up -d</pre>
         <div class="panel">
           <div class="panel-head"><h2 class="panel-title">阿里云 RAM 最小权限策略（强烈推荐）</h2></div>
           <div class="panel-body">
-            <p style="margin-top:0; color:var(--ink-secondary);">切勿使用主账号 AccessKey。建议在阿里云 RAM 控制台创建子账号，仅授予以下 4 个短信接口权限（含运营商回执查询）：</p>
+            <p style="margin-top:0; color:var(--ink-secondary);">切勿使用主账号 AccessKey。建议在阿里云 RAM 控制台创建子账号，仅授予以下 5 个短信接口权限（含回执与活跃统计查询）：</p>
             <div style="position:relative;">
               <pre class="code-block" id="code-ram">{
   "Version": "1",
@@ -343,7 +380,8 @@ docker compose up -d</pre>
         "dysms:QuerySmsSignList",
         "dysms:QuerySmsTemplateList",
         "dysms:SendSms",
-        "dysms:QuerySendDetails"
+        "dysms:QuerySendDetails",
+        "dysms:QuerySendStatistics"
       ],
       "Resource": "*"
     }
