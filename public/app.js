@@ -177,7 +177,10 @@
     document.getElementById('stat-monitored').textContent = stats.monitoredSigns;
     document.getElementById('stat-total-meta').textContent = `共 ${stats.totalSigns} 个签名（${stats.approvedSigns} 个已过审）`;
     document.getElementById('stat-attention').textContent = stats.attentionCount;
-    document.getElementById('stat-due-meta').textContent = `其中 ${stats.dueCount} 个已到期或待首次保活`;
+    document.getElementById('stat-due-meta').textContent =
+      stats.configErrorCount > 0
+        ? `含 ${stats.configErrorCount} 个配置异常熔断 · ${stats.dueCount} 个到期/待首次保活`
+        : `其中 ${stats.dueCount} 个已到期或待首次保活`;
     document.getElementById('stat-healthy').textContent = stats.healthyCount;
     document.getElementById('stat-accounts').textContent = stats.totalAccounts;
     document.getElementById('stat-scheduler-meta').textContent = scheduler.running
@@ -213,7 +216,10 @@
       if (state.filters.accountId && String(s.accountId) !== state.filters.accountId) {
         return false;
       }
-      if (state.filters.status === 'action' && !(s.healthStatus === 'due' || s.healthStatus === 'never_sent')) {
+      if (
+        state.filters.status === 'action' &&
+        !(s.healthStatus === 'due' || s.healthStatus === 'never_sent' || s.healthStatus === 'config_error')
+      ) {
         return false;
       }
       if (state.filters.status === 'warning' && s.healthStatus !== 'warning') {
@@ -235,6 +241,10 @@
 
   function renderHealthCell(sign) {
     const freezeWindow = state.overview?.settings?.freezeWindowDays || 180;
+    const retryBackoffActive = Boolean(sign.retryAfter && new Date(sign.retryAfter).getTime() > Date.now());
+    const retryBackoffHtml = retryBackoffActive
+      ? `<div class="sub-meta tnum" style="color:var(--warn);">瞬时失败退避中，将于 ${formatDateTime(sign.retryAfter)} 自动重试</div>`
+      : '';
 
     if (sign.healthStatus === 'not_approved') {
       return `
@@ -258,6 +268,19 @@
         </div>`;
     }
 
+    if (sign.healthStatus === 'config_error') {
+      return `
+        <div class="health-cell">
+          <div class="health-top">
+            <span class="badge badge-danger">配置异常·已熔断</span>
+            <span class="sub-meta">已停定时重试</span>
+          </div>
+          <div class="progress-track"><div class="progress-bar danger" style="width:100%"></div></div>
+          <div class="sub-meta error-text">${esc(sign.lastResultMessage || sign.lastResultCode || '接口校验未通过，请检查签名/模板参数')}</div>
+          <div class="sub-meta">请点右侧「配置」修正后自动恢复，或点「立即保活」测试</div>
+        </div>`;
+    }
+
     if (sign.healthStatus === 'never_sent') {
       return `
         <div class="health-cell">
@@ -267,6 +290,7 @@
           </div>
           <div class="progress-track"><div class="progress-bar warn" style="width:100%"></div></div>
           <div class="sub-meta">建议立即发送一次以建立活跃基线</div>
+          ${retryBackoffHtml}
         </div>`;
     }
 
@@ -289,6 +313,7 @@
         </div>
         <div class="progress-track"><div class="progress-bar ${barClass}" style="width:${pct}%"></div></div>
         <div class="sub-meta tnum">下次保活: ${formatDate(sign.nextKeepaliveAt)} · 每 ${sign.effectiveCycleDays} 天</div>
+        ${retryBackoffHtml}
       </div>`;
   }
 
@@ -480,12 +505,12 @@
               <div class="mono">${esc(log.templateCode || '—')}</div>
               <div class="sub-meta mono">${esc(log.phoneMasked)}</div>
             </td>
-            <td style="max-width:220px;">
+            <td style="min-width:220px; max-width:360px;">
               ${statusBadge}
-              <div class="sub-meta" title="${esc(log.message)}">${esc(log.message.slice(0, 36))}${log.message.length > 36 ? '…' : ''}</div>
+              <div class="sub-meta log-message${log.status === 'failed' ? ' error-text' : ''}">${esc(log.message)}</div>
               ${log.bizId ? `<div class="sub-meta mono">BizId: ${esc(log.bizId)}</div>` : ''}
             </td>
-            <td style="max-width:290px;">
+            <td style="max-width:280px;">
               ${renderReceiptCell(log)}
             </td>
             <td style="text-align:right; white-space:nowrap;">

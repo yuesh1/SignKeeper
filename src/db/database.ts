@@ -55,6 +55,9 @@ function migrateSchema(db: DatabaseSync): void {
       next_keepalive_at TEXT,
       last_result_code TEXT,
       last_result_message TEXT,
+      consecutive_failures INTEGER NOT NULL DEFAULT 0,
+      retry_paused INTEGER NOT NULL DEFAULT 0,
+      retry_after TEXT,
       synced_at TEXT NOT NULL,
       UNIQUE(account_id, sign_name),
       FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
@@ -137,7 +140,47 @@ function migrateSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_logs_sign ON keepalive_logs(sign_id);
   `);
 
-  // Safe additive migrations for existing SQLite databases
+  // Safe additive migrations for existing SQLite databases (signs table)
+  const signColumns = new Set(
+    (db.prepare('PRAGMA table_info(signs)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  let addedRetryPaused = false;
+  const signAdditiveCols: Array<[string, string]> = [
+    ['consecutive_failures', 'INTEGER NOT NULL DEFAULT 0'],
+    ['retry_paused', 'INTEGER NOT NULL DEFAULT 0'],
+    ['retry_after', 'TEXT'],
+  ];
+  for (const [col, def] of signAdditiveCols) {
+    if (!signColumns.has(col)) {
+      db.exec(`ALTER TABLE signs ADD COLUMN ${col} ${def};`);
+      if (col === 'retry_paused') addedRetryPaused = true;
+    }
+  }
+
+  // Retroactively pause existing signs stuck in deterministic validation errors after upgrade
+  if (addedRetryPaused) {
+    db.exec(`
+      UPDATE signs
+      SET retry_paused = 1, consecutive_failures = 1
+      WHERE last_result_code IN (
+        'isv.TEMPLATE_PARAMS_ILLEGAL',
+        'isv.TEMPLATE_MISSING_PARAMETERS',
+        'isv.INVALID_PARAMETERS',
+        'isv.SMS_TEMPLATE_ILLEGAL',
+        'isv.SMS_SIGNATURE_ILLEGAL',
+        'isv.SMS_SIGNATURE_SCENE_ILLEGAL',
+        'isv.MOBILE_NUMBER_ILLEGAL',
+        'isv.PARAM_LENGTH_LIMIT',
+        'InvalidAccessKeyId',
+        'InvalidAccessKeyId.NotFound',
+        'SignatureDoesNotMatch',
+        'Forbidden',
+        'PRECONDITION_FAILED'
+      );
+    `);
+  }
+
+  // Safe additive migrations for existing SQLite databases (keepalive_logs table)
   const logColumns = new Set(
     (db.prepare('PRAGMA table_info(keepalive_logs)').all() as Array<{ name: string }>).map((c) => c.name)
   );

@@ -53,6 +53,9 @@ export interface SignRecord {
   nextKeepaliveAt: string | null;
   lastResultCode: string | null;
   lastResultMessage: string | null;
+  consecutiveFailures: number;
+  retryPaused: boolean;
+  retryAfter: string | null;
   syncedAt: string;
 }
 
@@ -351,6 +354,18 @@ export class SignKeeperRepository {
         id
       );
 
+    // Clear circuit-breaker / backoff on signs under this account when credentials or defaults are updated
+    if (
+      input.accessKeyId !== undefined ||
+      (input.accessKeySecret && input.accessKeySecret.trim().length > 0) ||
+      input.defaultPhone !== undefined ||
+      input.defaultTemplateCode !== undefined
+    ) {
+      this.db
+        .prepare('UPDATE signs SET consecutive_failures = 0, retry_paused = 0, retry_after = NULL WHERE account_id = ?')
+        .run(id);
+    }
+
     return true;
   }
 
@@ -567,24 +582,53 @@ export class SignKeeperRepository {
       nextKeepaliveAt = addDaysIso(new Date(lastKeepaliveAt), effectiveCycle);
     }
 
-    this.db
-      .prepare(`
-        UPDATE signs
-        SET enabled = ?, phone_override = ?, template_code_override = ?,
-            template_params_override = ?, cycle_days_override = ?,
-            last_keepalive_at = ?, next_keepalive_at = ?
-        WHERE id = ?
-      `)
-      .run(
-        enabled,
-        phoneOverride,
-        templateCodeOverride,
-        templateParamsOverride,
-        cycleDaysOverride,
-        lastKeepaliveAt,
-        nextKeepaliveAt,
-        id
-      );
+    const isConfigChange =
+      input.enabled !== undefined ||
+      input.phoneOverride !== undefined ||
+      input.templateCodeOverride !== undefined ||
+      input.templateParamsOverride !== undefined ||
+      input.cycleDaysOverride !== undefined;
+
+    if (isConfigChange) {
+      this.db
+        .prepare(`
+          UPDATE signs
+          SET enabled = ?, phone_override = ?, template_code_override = ?,
+              template_params_override = ?, cycle_days_override = ?,
+              last_keepalive_at = ?, next_keepalive_at = ?,
+              consecutive_failures = 0, retry_paused = 0, retry_after = NULL
+          WHERE id = ?
+        `)
+        .run(
+          enabled,
+          phoneOverride,
+          templateCodeOverride,
+          templateParamsOverride,
+          cycleDaysOverride,
+          lastKeepaliveAt,
+          nextKeepaliveAt,
+          id
+        );
+    } else {
+      this.db
+        .prepare(`
+          UPDATE signs
+          SET enabled = ?, phone_override = ?, template_code_override = ?,
+              template_params_override = ?, cycle_days_override = ?,
+              last_keepalive_at = ?, next_keepalive_at = ?
+          WHERE id = ?
+        `)
+        .run(
+          enabled,
+          phoneOverride,
+          templateCodeOverride,
+          templateParamsOverride,
+          cycleDaysOverride,
+          lastKeepaliveAt,
+          nextKeepaliveAt,
+          id
+        );
+    }
 
     return true;
   }
@@ -598,6 +642,9 @@ export class SignKeeperRepository {
       cycleDays: number;
       nextKeepAliveAt?: string;
       now?: Date;
+      consecutiveFailures?: number;
+      retryPaused?: boolean;
+      retryAfter?: string | null;
     }
   ): void {
     const now = options.now ?? new Date();
@@ -608,18 +655,23 @@ export class SignKeeperRepository {
       this.db
         .prepare(`
           UPDATE signs
-          SET last_keepalive_at = ?, next_keepalive_at = ?, last_result_code = ?, last_result_message = ?
+          SET last_keepalive_at = ?, next_keepalive_at = ?, last_result_code = ?, last_result_message = ?,
+              consecutive_failures = 0, retry_paused = 0, retry_after = NULL
           WHERE id = ?
         `)
         .run(nowIso, nextIso, options.code, options.message, signId);
     } else {
+      const consecutiveFailures = options.consecutiveFailures ?? 1;
+      const retryPaused = options.retryPaused ? 1 : 0;
+      const retryAfter = options.retryAfter ?? null;
       this.db
         .prepare(`
           UPDATE signs
-          SET last_result_code = ?, last_result_message = ?
+          SET last_result_code = ?, last_result_message = ?,
+              consecutive_failures = ?, retry_paused = ?, retry_after = ?
           WHERE id = ?
         `)
-        .run(options.code, options.message, signId);
+        .run(options.code, options.message, consecutiveFailures, retryPaused, retryAfter, signId);
     }
   }
 
@@ -1229,6 +1281,9 @@ function mapSignRow(row: Record<string, unknown>): SignRecord {
     nextKeepaliveAt: row.next_keepalive_at ? String(row.next_keepalive_at) : null,
     lastResultCode: row.last_result_code ? String(row.last_result_code) : null,
     lastResultMessage: row.last_result_message ? String(row.last_result_message) : null,
+    consecutiveFailures: Number(row.consecutive_failures || 0),
+    retryPaused: Boolean(row.retry_paused),
+    retryAfter: row.retry_after ? String(row.retry_after) : null,
     syncedAt: String(row.synced_at),
   };
 }

@@ -119,8 +119,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
 
     const approvedSigns = signs.filter((s) => s.auditStatus === 'APPROVED');
     const monitoredSigns = approvedSigns.filter((s) => s.enabled && s.accountEnabled);
+    const configErrorCount = monitoredSigns.filter((s) => s.healthStatus === 'config_error').length;
     const attentionCount = monitoredSigns.filter(
-      (s) => s.healthStatus === 'due' || s.healthStatus === 'warning' || s.healthStatus === 'never_sent'
+      (s) =>
+        s.healthStatus === 'due' ||
+        s.healthStatus === 'warning' ||
+        s.healthStatus === 'never_sent' ||
+        s.healthStatus === 'config_error'
     ).length;
     const dueCount = monitoredSigns.filter(
       (s) => s.healthStatus === 'due' || s.healthStatus === 'never_sent'
@@ -139,6 +144,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
         healthyCount,
         attentionCount,
         dueCount,
+        configErrorCount,
         recentSuccessCount: recentSuccess,
       },
       scheduler: scheduler.getStatus(),

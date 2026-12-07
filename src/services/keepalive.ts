@@ -15,9 +15,17 @@ import {
   evaluateRateLimit,
   hashPhone,
 } from './rate-limiter.js';
+import { evaluateRetryDecision, type RetryDecision } from './retry-policy.js';
 import { buildAutoTemplateParams, renderTemplatePreview } from './template-params.js';
 
-export type SignHealthStatus = 'healthy' | 'warning' | 'due' | 'never_sent' | 'paused' | 'not_approved';
+export type SignHealthStatus =
+  | 'healthy'
+  | 'warning'
+  | 'due'
+  | 'never_sent'
+  | 'config_error'
+  | 'paused'
+  | 'not_approved';
 
 export interface EnrichedSignDTO extends SignRecord {
   effectivePhone: string;
@@ -63,6 +71,7 @@ export interface KeepAliveExecutionResult {
   logId: number;
   deferred?: boolean;
   nextKeepAliveAt?: string;
+  retryDecision?: RetryDecision;
 }
 
 export interface BatchKeepAliveOptions {
@@ -210,6 +219,8 @@ export class KeepAliveService {
       healthStatus = 'not_approved';
     } else if (!sign.enabled || !sign.accountEnabled) {
       healthStatus = 'paused';
+    } else if (sign.retryPaused) {
+      healthStatus = 'config_error';
     } else if (!sign.lastKeepaliveAt) {
       healthStatus = 'never_sent';
     } else if (
@@ -448,6 +459,11 @@ export class KeepAliveService {
       sign.signName
     );
 
+    const nextFailures = result.countsAsKeepAlive ? 0 : sign.consecutiveFailures + 1;
+    const retryDecision = result.countsAsKeepAlive
+      ? undefined
+      : evaluateRetryDecision(result.code, nextFailures, now);
+
     this.repo.recordSignKeepAliveOutcome(sign.id, {
       countsAsKeepAlive: result.countsAsKeepAlive,
       code: result.code,
@@ -455,6 +471,9 @@ export class KeepAliveService {
       cycleDays: enriched.effectiveCycleDays,
       nextKeepAliveAt: result.countsAsKeepAlive ? staggered.nextKeepAliveAt : undefined,
       now,
+      consecutiveFailures: nextFailures,
+      retryPaused: retryDecision?.shouldPauseScheduled ?? false,
+      retryAfter: retryDecision?.retryAfterIso ?? null,
     });
 
     const status: KeepAliveLogRecord['status'] = result.simulated
@@ -508,7 +527,9 @@ export class KeepAliveService {
           event: result.countsAsKeepAlive ? 'success' : 'failure',
           title: result.countsAsKeepAlive
             ? `签名保活提交成功：【${sign.signName}】`
-            : `签名保活失败：【${sign.signName}】`,
+            : retryDecision?.shouldPauseScheduled
+              ? `签名保活失败（已自动熔断）：【${sign.signName}】`
+              : `签名保活失败：【${sign.signName}】`,
           summary: result.message,
           details: [
             { label: '云账号', value: `${account.name} (${account.provider})` },
@@ -519,7 +540,9 @@ export class KeepAliveService {
             { label: '响应码', value: result.code },
             ...(result.countsAsKeepAlive
               ? [{ label: '下次保活', value: staggered.nextKeepAliveAt.slice(0, 10) }]
-              : []),
+              : retryDecision
+                ? [{ label: '重试策略', value: retryDecision.reason }]
+                : []),
             ...(result.requestId ? [{ label: 'RequestId', value: result.requestId }] : []),
           ],
           timestamp: now.toISOString(),
@@ -537,6 +560,7 @@ export class KeepAliveService {
       logId,
       deferred: false,
       nextKeepAliveAt: result.countsAsKeepAlive ? staggered.nextKeepAliveAt : undefined,
+      retryDecision,
     };
   }
 
@@ -678,14 +702,20 @@ export class KeepAliveService {
         ? { now: optionsOrNow, allowIntervalWait: triggerType === 'scheduled' }
         : { allowIntervalWait: triggerType === 'scheduled', ...optionsOrNow };
 
-    const signs = this.listEnrichedSigns(undefined, options.now);
-    const dueSigns = signs.filter(
-      (s) =>
-        s.enabled &&
-        s.accountEnabled &&
-        s.auditStatus === 'APPROVED' &&
-        (s.healthStatus === 'due' || s.healthStatus === 'never_sent')
-    );
+    const checkNow = options.now ?? new Date();
+    const signs = this.listEnrichedSigns(undefined, checkNow);
+    const dueSigns = signs.filter((s) => {
+      if (!s.enabled || !s.accountEnabled || s.auditStatus !== 'APPROVED') return false;
+      if (s.retryPaused) return false;
+      if (s.healthStatus !== 'due' && s.healthStatus !== 'never_sent') return false;
+      if (triggerType === 'scheduled' && s.retryAfter) {
+        const retryAtMs = new Date(s.retryAfter).getTime();
+        if (Number.isFinite(retryAtMs) && retryAtMs > checkNow.getTime()) {
+          return false;
+        }
+      }
+      return true;
+    });
 
     return this.executeBatchWithRateLimit(dueSigns, triggerType, options);
   }
@@ -724,6 +754,7 @@ export class KeepAliveService {
     const monitored = signs.filter((s) => s.auditStatus === 'APPROVED' && s.enabled && s.accountEnabled);
     const healthy = monitored.filter((s) => s.healthStatus === 'healthy');
     const warning = monitored.filter((s) => s.healthStatus === 'warning');
+    const configError = monitored.filter((s) => s.healthStatus === 'config_error');
     const due = monitored.filter((s) => s.healthStatus === 'due' || s.healthStatus === 'never_sent');
 
     const withDeadline = monitored
@@ -731,18 +762,22 @@ export class KeepAliveService {
       .sort((a, b) => (a.daysUntilFreeze ?? 999) - (b.daysUntilFreeze ?? 999));
     const nearest = withDeadline[0];
 
+    const configErrorPart = configError.length > 0 ? ` / 配置异常熔断 ${configError.length}` : '';
     const summary =
       `SignKeeper 运行正常（${trigger === 'scheduled' ? '月度例行健康心跳' : '手动触发报告'}）：` +
       `共纳管 ${accounts.length} 个云账号、${monitored.length} 个签名` +
-      `（健康 ${healthy.length} / 即将到期 ${warning.length} / 待处理 ${due.length}）。`;
+      `（健康 ${healthy.length} / 即将到期 ${warning.length} / 待处理 ${due.length}${configErrorPart}）。`;
 
     const results = await this.notifier.dispatch({
-      event: due.length > 0 ? 'warning' : 'test',
+      event: due.length > 0 || configError.length > 0 ? 'warning' : 'test',
       title: 'SignKeeper 短信签名健康心跳报告',
       summary,
       details: [
         { label: '已接入云账号', value: `${accounts.length} 个（启用 ${accounts.filter((a) => a.enabled).length} 个）` },
-        { label: '监控中签名', value: `${monitored.length} 个（健康 ${healthy.length} · 临期 ${warning.length} · 待处理 ${due.length}）` },
+        {
+          label: '监控中签名',
+          value: `${monitored.length} 个（健康 ${healthy.length} · 临期 ${warning.length} · 待处理 ${due.length}${configError.length > 0 ? ` · 熔断 ${configError.length}` : ''}）`,
+        },
         {
           label: '最近冻结预警',
           value: nearest

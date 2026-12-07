@@ -65,6 +65,9 @@ describe('KeepAlive enhancements (scene matching, cloud activity, alert cooldown
       nextKeepaliveAt: null,
       lastResultCode: null,
       lastResultMessage: null,
+      consecutiveFailures: 0,
+      retryPaused: false,
+      retryAfter: null,
       syncedAt: new Date().toISOString(),
     };
 
