@@ -28,6 +28,7 @@ export interface RemoteTemplate {
   rawStatus: string;
   associatedSignName?: string;
   variables: string[];
+  variableRules?: Record<string, string>;
   createdAt?: string;
 }
 

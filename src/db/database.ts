@@ -73,6 +73,7 @@ function migrateSchema(db: DatabaseSync): void {
       audit_status TEXT NOT NULL DEFAULT 'UNKNOWN',
       associated_sign_name TEXT,
       variables_json TEXT NOT NULL DEFAULT '[]',
+      variable_rules_json TEXT NOT NULL DEFAULT '{}',
       remote_created_at TEXT,
       synced_at TEXT NOT NULL,
       UNIQUE(account_id, template_code),
@@ -178,6 +179,14 @@ function migrateSchema(db: DatabaseSync): void {
         'PRECONDITION_FAILED'
       );
     `);
+  }
+
+  // Safe additive migrations for existing SQLite databases (templates table)
+  const templateColumns = new Set(
+    (db.prepare('PRAGMA table_info(templates)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!templateColumns.has('variable_rules_json')) {
+    db.exec("ALTER TABLE templates ADD COLUMN variable_rules_json TEXT NOT NULL DEFAULT '{}';");
   }
 
   // Safe additive migrations for existing SQLite databases (keepalive_logs table)

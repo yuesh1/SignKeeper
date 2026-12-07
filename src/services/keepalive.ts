@@ -16,7 +16,12 @@ import {
   hashPhone,
 } from './rate-limiter.js';
 import { evaluateRetryDecision, type RetryDecision } from './retry-policy.js';
-import { buildAutoTemplateParams, renderTemplatePreview } from './template-params.js';
+import {
+  buildAutoTemplateParams,
+  parseAliyunParamIllegalError,
+  renderTemplatePreview,
+  suggestValueForAliyunRule,
+} from './template-params.js';
 
 export type SignHealthStatus =
   | 'healthy'
@@ -36,6 +41,7 @@ export interface EnrichedSignDTO extends SignRecord {
     templateName: string;
     templateContent: string;
     variables: string[];
+    variableRules: Record<string, string>;
     source: 'sign_override' | 'associated' | 'account_default' | 'scene_match' | 'auto_first';
   } | null;
   previewParams: Record<string, string>;
@@ -107,6 +113,7 @@ export class KeepAliveService {
         templateName: match?.templateName || sign.templateCodeOverride,
         templateContent: match?.templateContent || '',
         variables: match?.variables || [],
+        variableRules: match?.variableRules ?? {},
         source: 'sign_override',
       };
     }
@@ -124,6 +131,7 @@ export class KeepAliveService {
         templateName: associated.templateName,
         templateContent: associated.templateContent,
         variables: associated.variables,
+        variableRules: associated.variableRules ?? {},
         source: 'associated',
       };
     }
@@ -136,6 +144,7 @@ export class KeepAliveService {
         templateName: match?.templateName || sign.accountDefaultTemplateCode,
         templateContent: match?.templateContent || '',
         variables: match?.variables || [],
+        variableRules: match?.variableRules ?? {},
         source: 'account_default',
       };
     }
@@ -151,6 +160,7 @@ export class KeepAliveService {
         templateName: sceneMatch.templateName,
         templateContent: sceneMatch.templateContent,
         variables: sceneMatch.variables,
+        variableRules: sceneMatch.variableRules ?? {},
         source: 'scene_match',
       };
     }
@@ -166,6 +176,7 @@ export class KeepAliveService {
         templateName: preferred.templateName,
         templateContent: preferred.templateContent,
         variables: preferred.variables,
+        variableRules: preferred.variableRules ?? {},
         source: 'auto_first',
       };
     }
@@ -188,7 +199,12 @@ export class KeepAliveService {
     const resolvedTemplate = this.resolveTemplateForSign(sign, accountTemplates);
 
     const previewParams = resolvedTemplate
-      ? buildAutoTemplateParams(resolvedTemplate.templateContent, sign.templateParamsOverride, now)
+      ? buildAutoTemplateParams(
+          resolvedTemplate.templateContent,
+          sign.templateParamsOverride,
+          now,
+          resolvedTemplate.variableRules
+        )
       : sign.templateParamsOverride ?? {};
 
     const previewText =
@@ -422,8 +438,13 @@ export class KeepAliveService {
 
     let result: SendSmsResult;
     const templateCode = enriched.resolvedTemplate?.templateCode ?? '';
-    const templateParams = enriched.resolvedTemplate
-      ? buildAutoTemplateParams(enriched.resolvedTemplate.templateContent, sign.templateParamsOverride, now)
+    let templateParams = enriched.resolvedTemplate
+      ? buildAutoTemplateParams(
+          enriched.resolvedTemplate.templateContent,
+          sign.templateParamsOverride,
+          now,
+          enriched.resolvedTemplate.variableRules
+        )
       : sign.templateParamsOverride ?? {};
 
     if (!enriched.readyForKeepAlive) {
@@ -435,19 +456,86 @@ export class KeepAliveService {
         durationMs: 0,
       };
     } else {
-      result = await provider.sendSms(
-        {
-          accessKeyId: account.accessKeyId,
-          accessKeySecret: account.accessKeySecret,
-          region: account.region,
-        },
-        {
+      const credentials = {
+        accessKeyId: account.accessKeyId,
+        accessKeySecret: account.accessKeySecret,
+        region: account.region,
+      };
+
+      result = await provider.sendSms(credentials, {
+        phoneNumber: enriched.effectivePhone,
+        signName: sign.signName,
+        templateCode,
+        templateParams,
+      });
+
+      // Self-heal Aliyun template variable rule mismatches (e.g. 变量status(状态正常)不符合[其他号码]的变量规范)
+      const MAX_PARAM_ADAPT_ATTEMPTS = 3;
+      const learnedRules: Record<string, string> = {};
+      const learnedValues: Record<string, string> = {};
+      const adaptedVars = new Set<string>();
+      const adaptNotes: string[] = [];
+
+      for (let attempt = 0; attempt < MAX_PARAM_ADAPT_ATTEMPTS; attempt++) {
+        if (result.countsAsKeepAlive || result.code !== 'isv.TEMPLATE_PARAMS_ILLEGAL') {
+          break;
+        }
+        const violation = parseAliyunParamIllegalError(result.message);
+        if (!violation) break;
+
+        // Never override values explicitly customized by the user
+        if (
+          sign.templateParamsOverride &&
+          Object.prototype.hasOwnProperty.call(sign.templateParamsOverride, violation.varName)
+        ) {
+          break;
+        }
+
+        // Prevent looping on the same variable if our suggestion was also rejected
+        if (adaptedVars.has(violation.varName)) {
+          break;
+        }
+
+        const suggested = suggestValueForAliyunRule(violation.ruleLabel, violation.varName, now);
+        if (!suggested || suggested === templateParams[violation.varName]) {
+          break;
+        }
+
+        adaptedVars.add(violation.varName);
+        templateParams = { ...templateParams, [violation.varName]: suggested };
+        learnedRules[violation.varName] = violation.ruleLabel;
+        learnedValues[violation.varName] = suggested;
+        adaptNotes.push(`${violation.varName}[${violation.ruleLabel}]→${suggested}`);
+
+        const retryResult = await provider.sendSms(credentials, {
           phoneNumber: enriched.effectivePhone,
           signName: sign.signName,
           templateCode,
           templateParams,
+        });
+        result = {
+          ...retryResult,
+          durationMs: result.durationMs + retryResult.durationMs,
+        };
+      }
+
+      if (Object.keys(learnedRules).length > 0 && result.countsAsKeepAlive) {
+        const savedOnTemplate = templateCode
+          ? this.repo.mergeTemplateVariableRules(account.id, templateCode, learnedRules)
+          : false;
+        if (!savedOnTemplate) {
+          this.repo.updateSignConfig(sign.id, {
+            templateParamsOverride: {
+              ...(sign.templateParamsOverride ?? {}),
+              ...learnedValues,
+            },
+          });
         }
-      );
+        result = {
+          ...result,
+          message: `${result.message}（已自动适配变量规范：${adaptNotes.join('，')}）`,
+        };
+      }
     }
 
     const settings = this.repo.getSettings();

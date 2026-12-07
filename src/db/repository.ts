@@ -69,6 +69,7 @@ export interface TemplateRecord {
   auditStatus: AuditStatus;
   associatedSignName: string | null;
   variables: string[];
+  variableRules?: Record<string, string>;
   remoteCreatedAt: string | null;
   syncedAt: string;
 }
@@ -458,8 +459,8 @@ export class SignKeeperRepository {
     const upsertStmt = this.db.prepare(`
       INSERT INTO templates (
         account_id, template_code, template_name, template_content, template_type,
-        audit_status, associated_sign_name, variables_json, remote_created_at, synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        audit_status, associated_sign_name, variables_json, variable_rules_json, remote_created_at, synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(account_id, template_code) DO UPDATE SET
         template_name = excluded.template_name,
         template_content = excluded.template_content,
@@ -467,6 +468,10 @@ export class SignKeeperRepository {
         audit_status = excluded.audit_status,
         associated_sign_name = excluded.associated_sign_name,
         variables_json = excluded.variables_json,
+        variable_rules_json = CASE
+          WHEN excluded.variable_rules_json != '{}' THEN excluded.variable_rules_json
+          ELSE templates.variable_rules_json
+        END,
         remote_created_at = excluded.remote_created_at,
         synced_at = excluded.synced_at
     `);
@@ -481,6 +486,7 @@ export class SignKeeperRepository {
         tpl.auditStatus,
         tpl.associatedSignName ?? null,
         JSON.stringify(tpl.variables),
+        JSON.stringify(tpl.variableRules ?? {}),
         tpl.createdAt ?? null,
         now
       );
@@ -695,9 +701,29 @@ export class SignKeeperRepository {
       auditStatus: String(row.audit_status) as AuditStatus,
       associatedSignName: row.associated_sign_name ? String(row.associated_sign_name) : null,
       variables: safeParseStringArray(String(row.variables_json || '[]')),
+      variableRules: safeParseRecord(String(row.variable_rules_json || '{}')) ?? {},
       remoteCreatedAt: row.remote_created_at ? String(row.remote_created_at) : null,
       syncedAt: String(row.synced_at),
     }));
+  }
+
+  mergeTemplateVariableRules(
+    accountId: number,
+    templateCode: string,
+    rules: Record<string, string>
+  ): boolean {
+    if (!templateCode || Object.keys(rules).length === 0) return false;
+    const row = this.db
+      .prepare('SELECT id, variable_rules_json FROM templates WHERE account_id = ? AND template_code = ?')
+      .get(accountId, templateCode) as { id: number; variable_rules_json: string } | undefined;
+    if (!row) return false;
+
+    const existing = safeParseRecord(String(row.variable_rules_json || '{}')) ?? {};
+    const merged = { ...existing, ...rules };
+    this.db
+      .prepare('UPDATE templates SET variable_rules_json = ? WHERE id = ?')
+      .run(JSON.stringify(merged), row.id);
+    return true;
   }
 
   // ==================== Keep-Alive Logs ====================

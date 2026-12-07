@@ -751,7 +751,12 @@
                   <div style="font-size:13px;">${esc(t.templateContent)}</div>
                   ${
                     t.variables.length > 0
-                      ? `<div class="sub-meta">变量: ${t.variables.map((v) => `<code class="mono">\${${esc(v)}}</code>`).join(' ')}</div>`
+                      ? `<div class="sub-meta">变量: ${t.variables
+                          .map((v) => {
+                            const rule = t.variableRules && t.variableRules[v] ? ` (${esc(t.variableRules[v])})` : '';
+                            return `<code class="mono">\${${esc(v)}}</code>${rule}`;
+                          })
+                          .join(' ')}</div>`
                       : '<div class="sub-meta">无变量</div>'
                   }
                 </td>

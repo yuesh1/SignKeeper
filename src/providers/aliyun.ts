@@ -133,6 +133,7 @@ interface QuerySmsTemplateListResponse extends AliyunBaseResponse {
     TemplateType?: number;
     AuditStatus?: string;
     SignatureName?: string;
+    TemplateRule?: string | Record<string, string>;
     CreateDate?: string;
   }>;
 }
@@ -335,6 +336,7 @@ export class AliyunSmsProvider implements SmsProvider {
 
       for (const item of list) {
         const content = item.TemplateContent || '';
+        const variableRules = parseTemplateRule(item.TemplateRule);
         allTemplates.push({
           templateCode: item.TemplateCode,
           templateName: item.TemplateName || item.TemplateCode,
@@ -344,6 +346,7 @@ export class AliyunSmsProvider implements SmsProvider {
           rawStatus: item.AuditStatus || 'UNKNOWN',
           associatedSignName: item.SignatureName || undefined,
           variables: extractTemplateVariables(content),
+          variableRules,
           createdAt: item.CreateDate,
         });
       }
@@ -662,3 +665,26 @@ function formatAliyunError(code?: string, message?: string): string {
   }
   return `${code || 'ERROR'}: ${message || '未知错误'}`;
 }
+
+function parseTemplateRule(raw?: string | Record<string, string>): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    if (typeof v === 'string' && v.trim()) {
+      out[k] = v.trim();
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+

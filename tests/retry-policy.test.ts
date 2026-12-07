@@ -291,4 +291,86 @@ describe('Retry policy classification and circuit breaker (Issue #1)', () => {
     migratedDb.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  it('self-heals isv.TEMPLATE_PARAMS_ILLEGAL by learning Aliyun variable rule and reusing it on future sends', async () => {
+    const db = openDatabase(':memory:');
+    const repo = new SignKeeperRepository(db, new CryptoVault({ envKey: 'test-key' }));
+
+    const sentPayloads: Array<Record<string, string> | undefined> = [];
+    const sendSmsSpy = vi.fn(async (_creds, req): Promise<SendSmsResult> => {
+      sentPayloads.push(req.templateParams);
+      const statusVal = req.templateParams?.status ?? '';
+      if (!/^[A-Za-z0-9]+$/.test(statusVal)) {
+        return {
+          success: false,
+          countsAsKeepAlive: false,
+          code: 'isv.TEMPLATE_PARAMS_ILLEGAL',
+          message: `模板变量值不符合阿里云变量属性规范 (isv.TEMPLATE_PARAMS_ILLEGAL: 模版中的变量status(${statusVal})不符合[其他号码]的变量规范!)`,
+          durationMs: 35,
+        };
+      }
+      return {
+        success: true,
+        countsAsKeepAlive: true,
+        code: 'OK',
+        message: '短信发送请求已受理（等待运营商回执）',
+        bizId: `biz-healed-${sentPayloads.length}`,
+        durationMs: 30,
+      };
+    });
+
+    const provider: SmsProvider = {
+      ...createMockProvider(async () => ({
+        success: true,
+        countsAsKeepAlive: true,
+        code: 'OK',
+        message: 'ok',
+        durationMs: 1,
+      })),
+      listTemplates: async () => [
+        {
+          templateCode: 'SMS_STATUS_001',
+          templateName: '状态通知',
+          templateContent: '当前工单状态码为：${status}',
+          templateType: '通知短信',
+          auditStatus: 'APPROVED',
+          associatedSignName: '测试保活签名',
+          variables: ['status'],
+        },
+      ],
+      sendSms: sendSmsSpy,
+    };
+
+    const service = new KeepAliveService(repo, new ProviderRegistry([provider]), new WebhookNotifier(repo));
+    const accId = repo.createAccount({
+      name: '自愈测试账号',
+      provider: 'aliyun',
+      accessKeyId: 'LTAI_HEAL',
+      accessKeySecret: 'SECRET_HEAL',
+      defaultPhone: '13800138000',
+    });
+    await service.syncAccount(accId);
+
+    const [sign] = service.listEnrichedSigns(accId);
+    const firstOutcome = await service.keepAliveSign(sign.id, 'manual', new Date('2026-12-07T01:00:00Z'));
+
+    expect(firstOutcome.result.countsAsKeepAlive).toBe(true);
+    expect(firstOutcome.result.message).toContain('已自动适配变量规范：status[其他号码]→2026');
+    expect(sendSmsSpy).toHaveBeenCalledTimes(2);
+    expect(sentPayloads[0]).toEqual({ status: '状态正常' });
+    expect(sentPayloads[1]).toEqual({ status: '2026' });
+
+    // Re-syncing templates without TemplateRule must preserve learned variableRules
+    await service.syncAccount(accId);
+    const [tpl] = repo.listTemplates(accId);
+    expect(tpl.variableRules).toEqual({ status: '其他号码' });
+
+    // Next keep-alive succeeds on the very first attempt using learned rule
+    const secondOutcome = await service.keepAliveSign(sign.id, 'manual', new Date('2026-12-08T01:00:00Z'));
+    expect(secondOutcome.result.countsAsKeepAlive).toBe(true);
+    expect(sendSmsSpy).toHaveBeenCalledTimes(3);
+    expect(sentPayloads[2]).toEqual({ status: '2026' });
+
+    db.close();
+  });
 });
